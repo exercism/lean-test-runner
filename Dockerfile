@@ -6,12 +6,12 @@ ENV ELAN_HOME=/usr/local/elan
 ENV PATH="${ELAN_HOME}/bin:${PATH}"
 
 ADD https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh /tmp/elan-init.sh
-RUN sh /tmp/elan-init.sh -y --no-modify-path --default-toolchain leanprover/lean4:v4.29.0 \
-    && elan default leanprover/lean4:v4.29.0 \
+RUN sh /tmp/elan-init.sh -y --no-modify-path --default-toolchain leanprover/lean4:v4.36.0 \
+    && elan default leanprover/lean4:v4.36.0 \
     && lean --version \
-    && rm -rf "${ELAN_HOME}/toolchains/leanprover--lean4---v4.29.0/lib/lean/Lean" \
-    && rm -rf "${ELAN_HOME}/toolchains/leanprover--lean4---v4.29.0/src/lean/Lean" 
-    
+    && rm -rf "${ELAN_HOME}/toolchains/leanprover--lean4---v4.36.0/lib/lean/Lean" \
+    && rm -rf "${ELAN_HOME}/toolchains/leanprover--lean4---v4.36.0/src/lean/Lean"
+
 WORKDIR /opt/test-runner
 COPY lean-toolchain lakefile.toml ./
 COPY vendor/ ./vendor/
