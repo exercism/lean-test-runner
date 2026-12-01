@@ -28,7 +28,7 @@ output_dir="$2"
 runner_dir=/opt/test-runner
 
 # Find the toolchain from lean-toolchain directly, which skips the elan proxy.
-# "leanprover/lean4:v4.29.0" is installed as "leanprover--lean4---v4.29.0".
+# "leanprover/lean4:<version>" is installed as "leanprover--lean4---<version>".
 toolchain_name=$(sed 's#/#--#; s#:#---#' "${runner_dir}/lean-toolchain")
 toolchain="${ELAN_HOME:-/usr/local/elan}/toolchains/${toolchain_name}"
 [ -x "${toolchain}/bin/lean" ] || exit 1
