@@ -369,8 +369,59 @@ private def runTestsIsolated (context : RunContext) (suites : List TestSuite) : 
     finally
       try IO.FS.removeFile logPath catch _ => pure ()
 
-/-- Print test summary -/
-def printSummary (stats : TestStats) : IO Unit := do
+/-!
+## `sorry` left in the solution
+
+A proof is not part of the compiled program, so the test of a theorem passes even while its proof is
+`sorry`. Lean warns about it when the solution is built, but the test program cannot tell. So that
+a run does not end with "ALL TESTS PASSED" for an unfinished solution, the summary names the Lean
+files next to the test file whose code still has a `sorry`.
+-/
+
+private partial def skipBlockComment : Nat → List Char → List Char
+  | 0, rest => rest
+  | _, [] => []
+  | depth, '/' :: '-' :: rest => skipBlockComment (depth + 1) rest
+  | depth, '-' :: '/' :: rest => skipBlockComment (depth - 1) rest
+  | depth, _ :: rest => skipBlockComment depth rest
+
+private partial def skipStringLiteral : List Char → List Char
+  | [] => []
+  | '\\' :: _ :: rest => skipStringLiteral rest
+  | '"' :: rest => rest
+  | _ :: rest => skipStringLiteral rest
+
+/-- The source without its comments and string literals. -/
+private partial def codeOnly (source : List Char) (code : Array Char := #[]) : List Char :=
+  match source with
+  | [] => code.toList
+  | '-' :: '-' :: rest => codeOnly (rest.dropWhile (· != '\n')) (code.push ' ')
+  | '/' :: '-' :: rest => codeOnly (skipBlockComment 1 rest) (code.push ' ')
+  | '\'' :: '"' :: '\'' :: rest => codeOnly rest (code.push ' ')
+  | '"' :: rest => codeOnly (skipStringLiteral rest) (code.push ' ')
+  | c :: rest => codeOnly rest (code.push c)
+
+/-- Whether the code of a Lean source still has a `sorry`, outside comments and string literals. -/
+def usesSorry (source : String) : Bool :=
+  mentionsName (String.ofList (codeOnly source.toList)) "sorry"
+
+/-- The Lean files in the current directory, other than test files, whose code still has a `sorry`.
+    `lake test` runs the tests from the folder of the exercise. -/
+def filesWithSorry : IO (List String) := do
+  try
+    let mut found : Array String := #[]
+    for entry in (← System.FilePath.readDir ".") do
+      let name := entry.fileName
+      if name.endsWith ".lean" && !name.endsWith "Test.lean" && name != "lakefile.lean" then
+        if usesSorry (← IO.FS.readFile entry.path) then
+          found := found.push name
+    return (found.qsort (· < ·)).toList
+  catch _ =>
+    return []
+
+/-- Print test summary.
+    `unfinished` names the files that still use `sorry` (see above). -/
+def printSummary (stats : TestStats) (unfinished : List String := []) : IO Unit := do
   IO.println ""
   IO.println s!"{boldColor}Test Summary:{resetColor}"
   IO.println s!"  Total:  {stats.total}"
@@ -383,8 +434,14 @@ def printSummary (stats : TestStats) : IO Unit := do
 
   if stats.failed > 0 || stats.errored > 0 then
     IO.println s!"\n{redColor}FAILED{resetColor}"
+  else if !unfinished.isEmpty then
+    IO.println s!"\n{yellowColor}NOT FINISHED{resetColor}"
   else
     IO.println s!"\n{greenColor}ALL TESTS PASSED{resetColor}"
+  for file in unfinished do
+    IO.println s!"{yellowColor}{file} still uses `sorry`.{resetColor}"
+  if !unfinished.isEmpty && stats.failed == 0 && stats.errored == 0 then
+    IO.println "The test of a theorem passes even while its proof is `sorry`, because a proof is never run."
 
 /-- Build the v3 `results.json` payload for a full run's `TestResult`s.
     `testCode` maps each test's description to its captured source.
@@ -447,13 +504,16 @@ def runTestSuites (suites : List TestSuite) : IO (List TestResult) := do
 
   let allResults := (← runTestsIsolated context suites).toList
   let stats := allResults.foldl (fun s r => s.addResult r.status) TestStats.empty
-  printSummary stats
+  printSummary stats (← filesWithSorry)
   writeResultsWith allResults context.testCode
   return allResults
 
-/-- Run multiple test suites and return exit code (0 = all passed, 1 = some failed/errored) -/
+/-- Run multiple test suites and return exit code
+    (0 = all passed, 1 = some failed/errored, or the solution still uses `sorry`) -/
 def runTestSuitesWithExitCode (suites : List TestSuite) : IO UInt32 := do
   let results ← runTestSuites suites
-  return if results.any (fun r => r.status != .pass) then 1 else 0
+  if (← IO.getEnv workerFromVar).isSome then
+    return 0
+  return if results.any (fun r => r.status != .pass) || !(← filesWithSorry).isEmpty then 1 else 0
 
 end LeanTest
