@@ -1,0 +1,15 @@
+name = "bakery"
+version = "0.1.0"
+defaultTargets = ["BakeryTest"]
+testDriver = "BakeryTest"
+
+[[lean_lib]]
+name = "LeanTest"
+srcDir = "vendor/LeanTest"
+
+[[lean_lib]]
+name = "Bakery"
+
+[[lean_exe]]
+name = "BakeryTest"
+root = "BakeryTest"
