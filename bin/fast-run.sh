@@ -87,8 +87,9 @@ unfinished=false
 for module in ${modules}; do
     lean_args=("${module}.lean" -o "${out}/${module}.olean" -i "${out}/${module}.ilean" -c "${out}/${module}.c")
     if ! lean_output=$("${toolchain}/bin/lean" -DwarningAsError=true "${lean_args[@]}" 2>&1); then
-        if [ "${module}" = Solution ] && grep -q sorry Solution.lean; then
-            # Try the solution once more with the `sorry` warning switched off. Every other
+        if [ "${module}" = Solution ] && printf '%s' "${lean_output}" | grep -q 'declaration uses .sorry.'; then
+            # The compiler says that a declaration uses `sorry`, which `admit` and `stop` also do.
+            # Try the solution once more with that warning switched off. Every other
             # warning is still an error, so this only succeeds for an unfinished solution.
             if lean_output=$("${toolchain}/bin/lean" -DwarningAsError=true -Dwarn.sorry=false "${lean_args[@]}" 2>&1); then
                 unfinished=true
@@ -127,8 +128,13 @@ done
 # EXERCISM_TEST_FILE is used to capture `test_code`.
 # For an unfinished solution, LeanTest asks the lean program named by LEAN which names of the
 # test file still depend on `sorry`, as it does under `lake test` on a student's machine.
-LEAN="${toolchain}/bin/lean" \
-    EXERCISM_OUTPUT_DIR="${output_dir}" EXERCISM_TEST_FILE="${build_dir}/ExerciseTest.lean" \
+# A solution that compiled without a warning has nothing to ask about, and skips that step.
+if ${unfinished}; then
+    export LEAN="${toolchain}/bin/lean"
+else
+    unset LEAN
+fi
+EXERCISM_OUTPUT_DIR="${output_dir}" EXERCISM_TEST_FILE="${build_dir}/ExerciseTest.lean" \
     "${out}/ExerciseTest" > /dev/null 2>&1
 
 [ -f "${output_dir}/results.json" ] || exit 1

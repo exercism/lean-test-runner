@@ -149,8 +149,13 @@ is still `sorry`. A function whose `sorry` is on a path that no test takes is mi
 way. Lean itself knows: `#print axioms name` lists `sorryAx` for every declaration that depends on
 a `sorry`, also through a lemma or a helper. So before the tests run, the first process asks Lean
 about the names that the test file uses, and a test that uses an unfinished one fails without being
-run. This is done only while a file of the solution still has a `sorry`, so a finished solution
-pays nothing for it.
+run.
+
+Lean is the judge, not the text of the solution: `admit` and `stop` are other ways to write
+`sorry`, and a search for the word would miss them. So Lean is asked whenever the `LEAN` variable
+names it. `lake test` always sets the variable. The test runner sets it only for a solution that
+the compiler reported as unfinished, so a finished solution pays nothing for it there.
+Without the variable, Lean is asked only while a file of the solution has the word `sorry`.
 
 Under `lake test` and on the test runner the same code runs, so both give the same results.
 -/
@@ -204,6 +209,13 @@ def filesWithSorry : IO (List String) := do
       return usesSorry (← IO.FS.readFile name)
     catch _ =>
       return false
+
+/-- The source of each Lean file in the current directory, other than test files. -/
+private def solutionSources : IO (List String) := do
+  let (_, solutionFiles) ← sourceFiles
+  solutionFiles.mapM fun (name : String) => do
+    try IO.FS.readFile name
+    catch _ => pure ""
 
 private def isNameStart (c : Char) : Bool :=
   c.isAlpha || c == '_'
@@ -350,13 +362,11 @@ def load : IO RunContext := do
   match (← IO.getEnv unfinishedVar) with
   | some names => return { testCode := testCode, unfinished := (names.splitOn " ").filter (· != "") }
   | none =>
-    let unfinishedFiles ← filesWithSorry
-    if unfinishedFiles.isEmpty || testSource == "" then
+    -- See "Declarations that depend on `sorry`" above for when Lean is asked.
+    let askLean := (← IO.getEnv leanVar).isSome || !(← filesWithSorry).isEmpty
+    if !askLean || testSource == "" then
       return { testCode := testCode }
-    let sources ← unfinishedFiles.mapM fun (name : String) => do
-      try IO.FS.readFile name
-      catch _ => pure ""
-    return { testCode := testCode, unfinished := ← findUnfinished testSource sources }
+    return { testCode := testCode, unfinished := ← findUnfinished testSource (← solutionSources) }
 
 /-- The first name used by the test that still depends on `sorry`, if there is one. -/
 def unfinishedName (context : RunContext) (testCase : TestCase) : Option String :=
@@ -577,14 +587,18 @@ private def runTestsIsolated (context : RunContext) (suites : List TestSuite) : 
 /-!
 ## `sorry` left in the solution
 
-When every test passed and a file of the solution still has a `sorry` (in a declaration that no
-test uses, or because Lean could not be asked), the run must not end with "ALL TESTS PASSED".
-The summary then names the files whose code still has a `sorry`.
+When every test passed and the solution is still unfinished, the run must not end with
+"ALL TESTS PASSED". That happens when a file of the solution still has a `sorry` (in a declaration
+that no test uses, or because Lean could not be asked), and when a declaration that depends on
+`sorry` is named by the test file outside its tests, as in a `theorem` that checks a proof.
+The summary then names those files and declarations.
 -/
 
 /-- Print test summary.
-    `unfinished` names the files that still use `sorry` (see above). -/
-def printSummary (stats : TestStats) (unfinished : List String := []) : IO Unit := do
+    `unfinished` names the files that still use `sorry`, and `unfinishedNames` the declarations
+    named by the test file that still depend on `sorry` (see above). -/
+def printSummary (stats : TestStats) (unfinished : List String := [])
+    (unfinishedNames : List String := []) : IO Unit := do
   IO.println ""
   IO.println s!"{boldColor}Test Summary:{resetColor}"
   IO.println s!"  Total:  {stats.total}"
@@ -597,13 +611,18 @@ def printSummary (stats : TestStats) (unfinished : List String := []) : IO Unit 
 
   if stats.failed > 0 || stats.errored > 0 then
     IO.println s!"\n{redColor}FAILED{resetColor}"
-  else if !unfinished.isEmpty then
+  else if !unfinished.isEmpty || !unfinishedNames.isEmpty then
     IO.println s!"\n{yellowColor}NOT FINISHED{resetColor}"
   else
     IO.println s!"\n{greenColor}ALL TESTS PASSED{resetColor}"
+  let allPassed := stats.failed == 0 && stats.errored == 0
+  -- A failed test has already named the declaration it was waiting for.
+  if allPassed then
+    for name in unfinishedNames do
+      IO.println s!"{yellowColor}`{name}` still depends on `sorry`.{resetColor}"
   for file in unfinished do
     IO.println s!"{yellowColor}{file} still uses `sorry`.{resetColor}"
-  if !unfinished.isEmpty && stats.failed == 0 && stats.errored == 0 then
+  if !unfinished.isEmpty && allPassed then
     IO.println "Replace every `sorry` to finish the solution."
 
 /-- Build the v3 `results.json` payload for a full run's `TestResult`s.
@@ -655,28 +674,32 @@ def writeResultsWith (results : List TestResult) (testCode : List (String × Str
 def writeResultsIfRequested (results : List TestResult) : IO Unit := do
   writeResultsWith results (← RunContext.loadTestCode)
 
+/-- Run the test suites as `runTestSuites` does. Also returns whether the solution is finished:
+    no file of it has a `sorry`, and no declaration named by the test file depends on one. -/
+private def runTestSuitesChecked (suites : List TestSuite) : IO (List TestResult × Bool) := do
+  let context ← RunContext.load
+  if let (some first, some logPath) := (← IO.getEnv workerFromVar, ← IO.getEnv workerLogVar) then
+    runWorker context suites (first.toNat?.getD 0) logPath
+    return ([], true)
+
+  let allResults := (← runTestsIsolated context suites).toList
+  let stats := allResults.foldl (fun s r => s.addResult r.status) TestStats.empty
+  let unfinishedFiles ← filesWithSorry
+  printSummary stats unfinishedFiles context.unfinished
+  writeResultsWith allResults context.testCode
+  return (allResults, unfinishedFiles.isEmpty && context.unfinished.isEmpty)
+
 /-- Run multiple test suites, print a summary.
     If the proper env vars are set, write `results.json`.
     In a worker process (see "Worker processes" above), run the tests the worker was asked for
     and report them to the process that started it. -/
 def runTestSuites (suites : List TestSuite) : IO (List TestResult) := do
-  let context ← RunContext.load
-  if let (some first, some logPath) := (← IO.getEnv workerFromVar, ← IO.getEnv workerLogVar) then
-    runWorker context suites (first.toNat?.getD 0) logPath
-    return []
-
-  let allResults := (← runTestsIsolated context suites).toList
-  let stats := allResults.foldl (fun s r => s.addResult r.status) TestStats.empty
-  printSummary stats (← filesWithSorry)
-  writeResultsWith allResults context.testCode
-  return allResults
+  return (← runTestSuitesChecked suites).1
 
 /-- Run multiple test suites and return exit code
-    (0 = all passed, 1 = some failed/errored, or the solution still uses `sorry`) -/
+    (0 = all passed, 1 = some failed/errored, or the solution is not finished) -/
 def runTestSuitesWithExitCode (suites : List TestSuite) : IO UInt32 := do
-  let results ← runTestSuites suites
-  if (← IO.getEnv workerFromVar).isSome then
-    return 0
-  return if results.any (fun r => r.status != .pass) || !(← filesWithSorry).isEmpty then 1 else 0
+  let (results, finished) ← runTestSuitesChecked suites
+  return if results.any (fun r => r.status != .pass) || !finished then 1 else 0
 
 end LeanTest

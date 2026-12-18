@@ -24,6 +24,7 @@ Once the test runner has finished, its results will be written to `<output-dir>/
 ## Unfinished solutions
 
 A solution in which some declarations still use `sorry` is built and tested all the same, as long as that is its only problem.
+The compiler decides what uses `sorry`, so `admit` and `stop`, which are other ways to write it, count as well.
 This is what lets a student of a concept exercise finish task 1, see its tests pass, and go on to task 2: `results.json` gives each test its `task_id`.
 
 - A test that uses a declaration that depends on `sorry` fails with a message that names the declaration.
