@@ -27,11 +27,13 @@ A solution in which some declarations still use `sorry` is built and tested all 
 This is what lets a student of a concept exercise finish task 1, see its tests pass, and go on to task 2: `results.json` gives each test its `task_id`.
 
 - A test that uses a declaration that depends on `sorry` fails with a message that names the declaration.
+  This also catches a theorem whose proof is `sorry`, which no test could notice by running.
+  `LeanTest` asks Lean for these declarations with `#print axioms`, and it does the same under `lake test` on a student's machine, so both report the same results.
 - A test that reaches a `sorry` in another way, or that crashes, stops only the worker process it runs in. It is reported as failed, and the tests after it still run.
 - A solution that uses `sorry` never passes. If all its tests pass, the `sorry` is reported as an error.
 - Any other warning is still an error.
 
-`bin/fast-run.sh` and the "Worker processes" section of `vendor/LeanTest/Test.lean` explain how this works.
+`bin/fast-run.sh`, and the sections "Declarations that depend on `sorry`" and "Worker processes" of `vendor/LeanTest/Test.lean`, explain how this works.
 
 ## Run the test runner on a solution using Docker
 

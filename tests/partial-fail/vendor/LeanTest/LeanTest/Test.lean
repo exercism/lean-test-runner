@@ -100,9 +100,13 @@ structure RunContext where
   /-- Names used in the test file whose declarations still depend on `sorry`. -/
   unfinished : List String := []
 
-/-- Set by the test runner: the names used in the test file whose declarations still depend on
-    `sorry`, separated by spaces. A test that uses one of them is reported as failed. -/
+/-- The names used in the test file whose declarations still depend on `sorry`, separated by
+    spaces. A test that uses one of them is reported as failed. The first process works the names
+    out (see "Declarations that depend on `sorry`" below) and hands them to its workers here. -/
 def unfinishedVar : String := "LEANTEST_UNFINISHED"
+
+/-- Set by `lake test`, and by the test runner: the path of the `lean` program. -/
+def leanVar : String := "LEAN"
 
 /-- Set in a worker process: the position of the first test it runs. -/
 def workerFromVar : String := "LEANTEST_WORKER_FROM"
@@ -137,23 +141,222 @@ where
     | '.' :: c :: _ => !(c.isAlpha || c == '_')
     | c :: _ => !isNameChar c
 
+/-!
+## Declarations that depend on `sorry`
+
+A proof is not part of the compiled program, so the test of a theorem cannot notice that its proof
+is still `sorry`. A function whose `sorry` is on a path that no test takes is missed in the same
+way. Lean itself knows: `#print axioms name` lists `sorryAx` for every declaration that depends on
+a `sorry`, also through a lemma or a helper. So before the tests run, the first process asks Lean
+about the names that the test file uses, and a test that uses an unfinished one fails without being
+run. This is done only while a file of the solution still has a `sorry`, so a finished solution
+pays nothing for it.
+
+Under `lake test` and on the test runner the same code runs, so both give the same results.
+-/
+
+private partial def skipBlockComment : Nat → List Char → List Char
+  | 0, rest => rest
+  | _, [] => []
+  | depth, '/' :: '-' :: rest => skipBlockComment (depth + 1) rest
+  | depth, '-' :: '/' :: rest => skipBlockComment (depth - 1) rest
+  | depth, _ :: rest => skipBlockComment depth rest
+
+private partial def skipStringLiteral : List Char → List Char
+  | [] => []
+  | '\\' :: _ :: rest => skipStringLiteral rest
+  | '"' :: rest => rest
+  | _ :: rest => skipStringLiteral rest
+
+/-- The source without its comments and string literals. -/
+private partial def codeOnly (source : List Char) (code : Array Char := #[]) : List Char :=
+  match source with
+  | [] => code.toList
+  | '-' :: '-' :: rest => codeOnly (rest.dropWhile (· != '\n')) (code.push ' ')
+  | '/' :: '-' :: rest => codeOnly (skipBlockComment 1 rest) (code.push ' ')
+  | '\'' :: '"' :: '\'' :: rest => codeOnly rest (code.push ' ')
+  | '"' :: rest => codeOnly (skipStringLiteral rest) (code.push ' ')
+  | c :: rest => codeOnly rest (code.push c)
+
+/-- Whether the code of a Lean source still has a `sorry`, outside comments and string literals. -/
+def usesSorry (source : String) : Bool :=
+  mentionsName (String.ofList (codeOnly source.toList)) "sorry"
+
+/-- The names of the Lean files in the current directory, split into the test files and the
+    files of the solution. `lake test` and the test runner both run the tests from the folder
+    that holds them. -/
+private def sourceFiles : IO (List String × List String) := do
+  try
+    let mut names : Array String := #[]
+    for entry in (← System.FilePath.readDir ".") do
+      let name := entry.fileName
+      if name.endsWith ".lean" && name != "lakefile.lean" then
+        names := names.push name
+    return (names.qsort (· < ·)).toList.partition (·.endsWith "Test.lean")
+  catch _ =>
+    return ([], [])
+
+/-- The Lean files in the current directory, other than test files, whose code still has a `sorry`. -/
+def filesWithSorry : IO (List String) := do
+  let (_, solutionFiles) ← sourceFiles
+  solutionFiles.filterM fun name => do
+    try
+      return usesSorry (← IO.FS.readFile name)
+    catch _ =>
+      return false
+
+private def isNameStart (c : Char) : Bool :=
+  c.isAlpha || c == '_'
+
+/-- Read one dotted name, such as `Lasagna.plan.minutes`, from the front of `chars`.
+    Returns its parts and what follows it. -/
+private partial def readDottedName (chars : List Char) (parts : Array String := #[]) :
+    Array String × List Char :=
+  match chars with
+  | c :: _ =>
+    if isNameStart c then
+      let part := chars.takeWhile isNameChar
+      let rest := chars.drop part.length
+      let parts := parts.push (String.ofList part)
+      match rest with
+      | '.' :: d :: _ => if isNameStart d then readDottedName (rest.drop 1) parts else (parts, rest)
+      | _ => (parts, rest)
+    else (parts, chars)
+  | [] => (parts, chars)
+
+private partial def collectDottedNames (roots : List String) (previous : Char) (chars : List Char)
+    (found : Array String) : Array String :=
+  match chars with
+  | [] => found
+  | c :: rest =>
+    if isNameStart c && !(isNameChar previous || previous == '.') then
+      -- `readDottedName` takes at least `c`, and what it took ends with a character of a name.
+      let (parts, after) := readDottedName chars
+      let name := String.intercalate "." parts.toList
+      let found :=
+        if parts.size ≥ 2 && roots.contains parts[0]! && !found.contains name then found.push name
+        else found
+      collectDottedNames roots c after found
+    else collectDottedNames roots c rest found
+
+/-- The dotted names in `code` whose first part is one of `roots`, without repeats. -/
+def dottedNames (code : String) (roots : List String) : List String :=
+  (collectDottedNames roots ' ' (codeOnly code.toList) #[]).toList
+
+/-- The first part of the name of each `namespace` that a source opens. -/
+def namespaceRoots (source : String) : List String :=
+  (source.splitOn "\n").filterMap fun line =>
+    let chars := line.toList.dropWhile (· == ' ')
+    if startsWithChars chars "namespace ".toList then
+      let name := (chars.drop "namespace ".length).dropWhile (· == ' ')
+      let root := name.takeWhile isNameChar
+      if root.isEmpty then none else some (String.ofList root)
+    else none
+
+/-- `Lasagna.plan.minutes` gives `Lasagna.plan` and `Lasagna.plan.minutes`: the name may be a field
+    of a shorter name that is a declaration. -/
+private def namePrefixes (name : String) : List String :=
+  let parts := name.splitOn "."
+  (List.range parts.length).filterMap fun i =>
+    if i ≥ 1 then some (String.intercalate "." (parts.take (i + 1))) else none
+
+/-- What `#print axioms` said about each name in `output`: whether its declaration depends on
+    `sorry`. A name that is not a declaration gets an error instead, and is left out.
+    A message reads `'Name' depends on axioms: [sorryAx]`, and a long list of axioms continues on
+    the next lines, which are indented. -/
+private def axiomVerdicts (output : String) : List (String × Bool) :=
+  let step (verdicts : List (String × Bool)) (line : String) : List (String × Bool) :=
+    match line.toList with
+    | '\'' :: rest =>
+      let name := String.ofList (rest.takeWhile (· != '\''))
+      (name, mentionsName line "sorryAx") :: verdicts
+    | ' ' :: _ =>
+      match verdicts with
+      | (name, depends) :: others => (name, depends || mentionsName line "sorryAx") :: others
+      | [] => verdicts
+    | _ => verdicts
+  (output.splitOn "\n").foldl step []
+
+/-- Where `lake build` puts the compiled modules of a package, from the folder of the package. -/
+private def lakeLibDir : System.FilePath := ".lake" / "build" / "lib" / "lean"
+
+/-- Run Lean on `source`, and return what it printed. -/
+private def runLean (source : String) : IO String := do
+  let (handle, path) ← IO.FS.createTempFile
+  let removeFile : IO Unit := do
+    try IO.FS.removeFile path
+    catch _ => pure ()
+  try
+    handle.putStr source
+    handle.flush
+    let lean := (← IO.getEnv leanVar).getD "lean"
+    -- `lake test` and the test runner set `LEAN_PATH`. A test program that is started by hand
+    -- finds the solution where lake built it.
+    let env :=
+      if (← IO.getEnv "LEAN_PATH").isNone && (← System.FilePath.pathExists lakeLibDir) then
+        #[("LEAN_PATH", some lakeLibDir.toString)]
+      else #[]
+    let output ← IO.Process.output { cmd := lean, args := #[path.toString], env := env }
+    removeFile
+    return output.stdout
+  catch e =>
+    removeFile
+    throw e
+
+/-- The names used in `testSource` whose declarations in the solution still depend on `sorry`.
+    Asks Lean with `#print axioms`. Returns no name when Lean could not be asked: the summary
+    still reports the `sorry` then (see "`sorry` left in the solution" below). -/
+def findUnfinished (testSource : String) (solutionSources : List String) : IO (List String) := do
+  let roots := (solutionSources.flatMap namespaceRoots).eraseDups
+  let names := dottedNames testSource roots
+  if names.isEmpty then
+    return []
+  let candidates := (names.flatMap namePrefixes).eraseDups
+  let imports := (testSource.splitOn "\n").filter fun line =>
+    let chars := line.toList.dropWhile (· == ' ')
+    startsWithChars chars "import ".toList && !mentionsName line "LeanTest"
+  let query := String.intercalate "\n" (imports ++ candidates.map (s!"#print axioms {·}")) ++ "\n"
+  let verdicts := axiomVerdicts (← try runLean query catch _ => pure "")
+  -- A name is unfinished if its longest prefix that is a declaration depends on `sorry`.
+  return names.filter fun name =>
+    ((namePrefixes name).reverse.findSome? (fun candidate => verdicts.lookup candidate)).getD false
+
 namespace RunContext
 
-/-- Read the test file named by `EXERCISM_TEST_FILE` and the names in `LEANTEST_UNFINISHED`. -/
+/-- The test file: the one named by `EXERCISM_TEST_FILE`, or else the only `…Test.lean` in the
+    current directory. -/
+private def testFile : IO (Option String) := do
+  match (← IO.getEnv "EXERCISM_TEST_FILE") with
+  | some path => return some path
+  | none =>
+    match (← sourceFiles).1 with
+    | [name] => return some name
+    | _ => return none
+
+/-- The source of each test in the test file, by description. -/
+def loadTestCode : IO (List (String × String)) := do
+  match (← testFile) with
+  | none => return []
+  | some path => try return SourceParser.extractTestBodies (← IO.FS.readFile path) catch _ => return []
+
+/-- Read the test file, and find the names it uses that still depend on `sorry`.
+    A worker process is handed the names in `LEANTEST_UNFINISHED`. -/
 def load : IO RunContext := do
-  let testCode ←
-    match (← IO.getEnv "EXERCISM_TEST_FILE") with
-    | none => pure []
-    | some path =>
-      try
-        let source ← IO.FS.readFile path
-        pure (SourceParser.extractTestBodies source)
-      catch _ => pure []
-  let unfinished :=
-    match (← IO.getEnv unfinishedVar) with
-    | none => []
-    | some names => (names.splitOn " ").filter (· != "")
-  return { testCode := testCode, unfinished := unfinished }
+  let testSource ←
+    match (← testFile) with
+    | none => pure ""
+    | some path => try IO.FS.readFile path catch _ => pure ""
+  let testCode := SourceParser.extractTestBodies testSource
+  match (← IO.getEnv unfinishedVar) with
+  | some names => return { testCode := testCode, unfinished := (names.splitOn " ").filter (· != "") }
+  | none =>
+    let unfinishedFiles ← filesWithSorry
+    if unfinishedFiles.isEmpty || testSource == "" then
+      return { testCode := testCode }
+    let sources ← unfinishedFiles.mapM fun (name : String) => do
+      try IO.FS.readFile name
+      catch _ => pure ""
+    return { testCode := testCode, unfinished := ← findUnfinished testSource sources }
 
 /-- The first name used by the test that still depends on `sorry`, if there is one. -/
 def unfinishedName (context : RunContext) (testCase : TestCase) : Option String :=
@@ -307,12 +510,14 @@ private def stoppedResult (testCase : TestCase) (stderr : List String) : TestRes
 
 /-- Start a worker for the tests from position `first` on and wait for it.
     Returns the lines the worker wrote to stderr, or `none` if no worker could be started. -/
-private def startWorker (first : Nat) (logPath : System.FilePath) : IO (Option (List String)) := do
+private def startWorker (context : RunContext) (first : Nat) (logPath : System.FilePath) :
+    IO (Option (List String)) := do
   try
     IO.FS.writeFile logPath ""
     let worker ← IO.Process.spawn {
       cmd := (← IO.appPath).toString
-      env := #[(workerFromVar, some (toString first)), (workerLogVar, some logPath.toString)]
+      env := #[(workerFromVar, some (toString first)), (workerLogVar, some logPath.toString),
+               (unfinishedVar, some (String.intercalate " " context.unfinished))]
       stdout := .inherit
       stderr := .piped }
     let stderr := (String.fromUTF8? (← worker.stderr.readBinToEnd)).getD ""
@@ -329,7 +534,7 @@ private partial def superviseFrom (context : RunContext) (suites : List TestSuit
   if first ≥ cases.size then
     return results
   (← IO.getStdout).flush
-  match (← startWorker first logPath) with
+  match (← startWorker context first logPath) with
   | none => return results ++ (← runTestsFrom context suites first)
   | some stderr =>
     let (reported, finished) ← readWorkerLog logPath first
@@ -372,52 +577,10 @@ private def runTestsIsolated (context : RunContext) (suites : List TestSuite) : 
 /-!
 ## `sorry` left in the solution
 
-A proof is not part of the compiled program, so the test of a theorem passes even while its proof is
-`sorry`. Lean warns about it when the solution is built, but the test program cannot tell. So that
-a run does not end with "ALL TESTS PASSED" for an unfinished solution, the summary names the Lean
-files next to the test file whose code still has a `sorry`.
+When every test passed and a file of the solution still has a `sorry` (in a declaration that no
+test uses, or because Lean could not be asked), the run must not end with "ALL TESTS PASSED".
+The summary then names the files whose code still has a `sorry`.
 -/
-
-private partial def skipBlockComment : Nat → List Char → List Char
-  | 0, rest => rest
-  | _, [] => []
-  | depth, '/' :: '-' :: rest => skipBlockComment (depth + 1) rest
-  | depth, '-' :: '/' :: rest => skipBlockComment (depth - 1) rest
-  | depth, _ :: rest => skipBlockComment depth rest
-
-private partial def skipStringLiteral : List Char → List Char
-  | [] => []
-  | '\\' :: _ :: rest => skipStringLiteral rest
-  | '"' :: rest => rest
-  | _ :: rest => skipStringLiteral rest
-
-/-- The source without its comments and string literals. -/
-private partial def codeOnly (source : List Char) (code : Array Char := #[]) : List Char :=
-  match source with
-  | [] => code.toList
-  | '-' :: '-' :: rest => codeOnly (rest.dropWhile (· != '\n')) (code.push ' ')
-  | '/' :: '-' :: rest => codeOnly (skipBlockComment 1 rest) (code.push ' ')
-  | '\'' :: '"' :: '\'' :: rest => codeOnly rest (code.push ' ')
-  | '"' :: rest => codeOnly (skipStringLiteral rest) (code.push ' ')
-  | c :: rest => codeOnly rest (code.push c)
-
-/-- Whether the code of a Lean source still has a `sorry`, outside comments and string literals. -/
-def usesSorry (source : String) : Bool :=
-  mentionsName (String.ofList (codeOnly source.toList)) "sorry"
-
-/-- The Lean files in the current directory, other than test files, whose code still has a `sorry`.
-    `lake test` runs the tests from the folder of the exercise. -/
-def filesWithSorry : IO (List String) := do
-  try
-    let mut found : Array String := #[]
-    for entry in (← System.FilePath.readDir ".") do
-      let name := entry.fileName
-      if name.endsWith ".lean" && !name.endsWith "Test.lean" && name != "lakefile.lean" then
-        if usesSorry (← IO.FS.readFile entry.path) then
-          found := found.push name
-    return (found.qsort (· < ·)).toList
-  catch _ =>
-    return []
 
 /-- Print test summary.
     `unfinished` names the files that still use `sorry` (see above). -/
@@ -441,7 +604,7 @@ def printSummary (stats : TestStats) (unfinished : List String := []) : IO Unit 
   for file in unfinished do
     IO.println s!"{yellowColor}{file} still uses `sorry`.{resetColor}"
   if !unfinished.isEmpty && stats.failed == 0 && stats.errored == 0 then
-    IO.println "The test of a theorem passes even while its proof is `sorry`, because a proof is never run."
+    IO.println "Replace every `sorry` to finish the solution."
 
 /-- Build the v3 `results.json` payload for a full run's `TestResult`s.
     `testCode` maps each test's description to its captured source.
@@ -490,7 +653,7 @@ def writeResultsWith (results : List TestResult) (testCode : List (String × Str
     Reads `EXERCISM_TEST_FILE` (if set) to source `test_code` from the test file.
     Silently does nothing when `EXERCISM_OUTPUT_DIR` is unset. -/
 def writeResultsIfRequested (results : List TestResult) : IO Unit := do
-  writeResultsWith results (← RunContext.load).testCode
+  writeResultsWith results (← RunContext.loadTestCode)
 
 /-- Run multiple test suites, print a summary.
     If the proper env vars are set, write `results.json`.

@@ -18,7 +18,8 @@
 # tested all the same, so that a student gets the results of the tasks they have finished.
 # Any other warning is still an error. Three things keep `sorry` from ever counting as a pass:
 # - a test that uses a declaration that depends on `sorry` is reported as failed without being
-#   run (the names are found with `#print axioms` and passed in LEANTEST_UNFINISHED);
+#   run (LeanTest finds the names with `#print axioms`, see "Declarations that depend on
+#   `sorry`" in vendor/LeanTest/Test.lean);
 # - a test that reaches a `sorry` in another way stops its worker process, and LeanTest
 #   reports it as failed (see "Worker processes" in vendor/LeanTest/Test.lean);
 # - if every test still passed, this script exits with 1, and `lake test` reports the `sorry`.
@@ -122,41 +123,11 @@ done
     > "${out}/link.log" 2>&1 || exit 1
 [ -s "${out}/link.log" ] && exit 1
 
-# For an unfinished solution, find the names in the test file that depend on `sorry`.
-# The candidates are the dotted names that start with a namespace of the solution, such as
-# `Lasagna.totalTime`, and each of their prefixes, since `Lasagna.plan.minutes` may be a field
-# of `Lasagna.plan`. `#print axioms` prints a message for each candidate that is a declaration,
-# and the message lists `sorryAx` if the declaration depends on `sorry`. A name is unfinished
-# if its longest prefix that is a declaration depends on `sorry`.
-unfinished_names=""
-if ${unfinished}; then
-    namespaces=$(sed -nE 's/^[[:space:]]*namespace[[:space:]]+([A-Za-z_][A-Za-z0-9_]*).*/\1/p' Solution.lean \
-        | sort -u | paste -sd '|' -)
-    if [ -n "${namespaces}" ]; then
-        grep -oE "(^|[^A-Za-z0-9_'!?.])(${namespaces})(\.[A-Za-z_][A-Za-z0-9_'!?]*)+" ExerciseTest.lean \
-            | sed -E 's/^[^A-Za-z_]//' | sort -u > "${out}/names.txt"
-        awk -F. '{ name = $1; for (i = 2; i <= NF; i++) { name = name "." $i; print name } }' "${out}/names.txt" \
-            | sort -u > "${out}/candidates.txt"
-        { echo "import Solution"; sed 's/^/#print axioms /' "${out}/candidates.txt"; } > "${out}/Unfinished.lean"
-        # Candidate n is on line n + 1. A candidate that is not a declaration gives an error,
-        # which makes lean exit with 1 and is left out of the verdicts.
-        "${toolchain}/bin/lean" --json "${out}/Unfinished.lean" > "${out}/axioms.json" 2> /dev/null
-        jq -r 'select(.severity == "information") | "\(.pos.line - 1) \(.data | test("sorryAx"))"' \
-            "${out}/axioms.json" > "${out}/verdicts.txt" || exit 1
-        unfinished_names=$(awk '
-            FILENAME == ARGV[1] { verdict[$1] = $2; next }
-            FILENAME == ARGV[2] { if (FNR in verdict) depends[$0] = verdict[FNR]; next }
-            {
-                name = $0
-                while (!(name in depends) && name ~ /\./) sub(/\.[^.]*$/, "", name)
-                if (depends[name] == "true") printf "%s ", $0
-            }' "${out}/verdicts.txt" "${out}/candidates.txt" "${out}/names.txt")
-    fi
-fi
-
 # LeanTest.runTestSuites writes results.json to EXERCISM_OUTPUT_DIR once all the tests have run.
 # EXERCISM_TEST_FILE is used to capture `test_code`.
-LEANTEST_UNFINISHED="${unfinished_names}" \
+# For an unfinished solution, LeanTest asks the lean program named by LEAN which names of the
+# test file still depend on `sorry`, as it does under `lake test` on a student's machine.
+LEAN="${toolchain}/bin/lean" \
     EXERCISM_OUTPUT_DIR="${output_dir}" EXERCISM_TEST_FILE="${build_dir}/ExerciseTest.lean" \
     "${out}/ExerciseTest" > /dev/null 2>&1
 
