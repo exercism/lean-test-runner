@@ -22,7 +22,9 @@
 #   `sorry`" in vendor/LeanTest/Test.lean);
 # - a test that reaches a `sorry` in another way stops its worker process, and LeanTest
 #   reports it as failed (see "Worker processes" in vendor/LeanTest/Test.lean);
-# - if every test still passed, this script exits with 1, and `lake test` reports the `sorry`.
+# - if every test still passed, this script reports the `sorry` warnings of its first compile
+#   as errors, as `lake --wfail test` would, and so it does when a constant that is still
+#   `sorry` stops the test program as it starts, before any test runs.
 # If an unfinished solution or its tests do not compile for another reason, the errors are
 # reported from here without the `sorry` warnings, which would only hide the real problem.
 
@@ -133,6 +135,7 @@ for module in ${modules}; do
             # The compiler says that a declaration uses `sorry`, which `admit` and `stop` also do.
             # Try the solution once more with that warning switched off. Every other
             # warning is still an error, so this only succeeds for an unfinished solution.
+            strict_output="${lean_output}"
             if run_lean "${module}" -DwarningAsError=true -Dwarn.sorry=false "${lean_args[@]}"; then
                 unfinished=true
             else
@@ -189,13 +192,21 @@ else
     unset LEANTEST_EVAL_OUTPUT
 fi
 EXERCISM_OUTPUT_DIR="${output_dir}" EXERCISM_TEST_FILE="${build_dir}/ExerciseTest.lean" \
-    "${out}/ExerciseTest" > /dev/null 2>&1
+    "${out}/ExerciseTest" > /dev/null 2> "${out}/tests.stderr"
 
+# A constant that is still `sorry` stops the program as it starts, before any test runs.
+# `lake test` would report the `sorry` warnings of the first compile, so report them here.
+if [ ! -f "${output_dir}/results.json" ] && ${unfinished} \
+    && grep -q "executed 'sorry'" "${out}/tests.stderr"; then
+    report_errors "${strict_output}" && exit 0
+fi
 [ -f "${output_dir}/results.json" ] || exit 1
 
-# An unfinished solution must not pass. If no test failed, leave the report to `lake test`.
+# An unfinished solution must not pass. If no test failed, report the `sorry` warnings of the
+# first compile as errors, as `lake --wfail test` would.
 if ${unfinished} && [ "$(jq -r '.status' "${output_dir}/results.json")" = "pass" ]; then
     rm -f "${output_dir}/results.json"
+    report_errors "${strict_output}" && exit 0
     exit 1
 fi
 exit 0

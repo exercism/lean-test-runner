@@ -32,6 +32,8 @@ This is what lets a student of a concept exercise finish task 1, see its tests p
   `LeanTest` asks Lean for these declarations with `#print axioms`, and it does the same under `lake test` on a student's machine, so both report the same results.
 - A test that reaches a `sorry` in another way, or that crashes, stops only the worker process it runs in. It is reported as failed, and the tests after it still run.
 - A solution that uses `sorry` never passes. If all its tests pass, the `sorry` is reported as an error.
+- A constant that is still `sorry` stops the test program as it starts, before any test runs. The `sorry` is reported as an error, as `lake test` would.
+  In both cases the runner reports it directly, without running `lake test`.
 - Any other warning is still an error.
 
 `bin/fast-run.sh`, and the sections "Declarations that depend on `sorry`" and "Worker processes" of `vendor/LeanTest/Test.lean`, explain how this works.
