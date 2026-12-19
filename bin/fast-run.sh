@@ -22,9 +22,10 @@
 #   `sorry`" in vendor/LeanTest/Test.lean);
 # - a test that reaches a `sorry` in another way stops its worker process, and LeanTest
 #   reports it as failed (see "Worker processes" in vendor/LeanTest/Test.lean);
-# - if every test still passed, this script reports the `sorry` warnings of its first compile
-#   as errors, as `lake --wfail test` would, and so it does when a constant that is still
-#   `sorry` stops the test program as it starts, before any test runs.
+# - if every test still passed, LeanTest reports the `sorry` warnings of the first compile as
+#   errors, as `lake --wfail test` would, and so it does when a constant that is still `sorry`
+#   stops the test program as it starts, before any test runs (see "`sorry` left in the
+#   solution" in vendor/LeanTest/Test.lean). The script hands it those errors.
 # If an unfinished solution or its tests do not compile for another reason, the errors are
 # reported from here without the `sorry` warnings, which would only hide the real problem.
 
@@ -71,14 +72,17 @@ cflags=(
     -nostdinc -isystem "${toolchain}/include/clang" -O3 -DNDEBUG -DLEAN_EXPORTING
 )
 
-# Write a results.json that reports the errors in lean's output ($1), in the format
-# bin/run.sh gives the errors of `lake test`: "error: Solution.lean:4:2: <message>".
-# Fails if the output has no error.
-report_errors () {
-    errors=$(printf '%s\n' "$1" | awk '
+# Print the errors in lean's output ($1), in the format bin/run.sh gives the errors of
+# `lake test`: "error: Solution.lean:4:2: <message>".
+format_errors () {
+    printf '%s\n' "$1" | awk '
         /^[^: ]+\.lean:[0-9]+:[0-9]+: (error|warning|info)/ { keep = ($0 ~ /^[^: ]+\.lean:[0-9]+:[0-9]+: error/) }
         keep { print }
-    ' | sed -E 's/^([^: ]+\.lean:[0-9]+:[0-9]+): error(\([^)]*\))?: /error: \1: /')
+    ' | sed -E 's/^([^: ]+\.lean:[0-9]+:[0-9]+): error(\([^)]*\))?: /error: \1: /'
+}
+# Write a results.json that reports the errors in lean's output ($1). Fails if it has no error.
+report_errors () {
+    errors=$(format_errors "$1")
     [ -n "${errors}" ] || return 1
     # The message goes through stdin, not an argument, which has a size limit. The interface
     # limits it to 65535 characters.
@@ -174,10 +178,14 @@ done
 # For an unfinished solution, LeanTest asks the lean program named by LEAN which names of the
 # test file still depend on `sorry`, as it does under `lake test` on a student's machine.
 # A solution that compiled without a warning has nothing to ask about, and skips that step.
+# LEANTEST_COMPILE_ERRORS names the errors of the strict compile, which LeanTest reports when the
+# tests cannot show that the solution is unfinished (see "`sorry` left in the solution" there).
 if ${unfinished}; then
     export LEAN="${toolchain}/bin/lean"
+    printf '%s' "$(format_errors "${strict_output}")" > "${out}/compile-errors.txt"
+    export LEANTEST_COMPILE_ERRORS="${out}/compile-errors.txt"
 else
-    unset LEAN
+    unset LEAN LEANTEST_COMPILE_ERRORS
 fi
 # The tests get the time that is left until 18 seconds into the run, and at least 3 seconds.
 # A single test may take 3 seconds (see "Time limits" in vendor/LeanTest/Test.lean).
@@ -194,16 +202,17 @@ fi
 EXERCISM_OUTPUT_DIR="${output_dir}" EXERCISM_TEST_FILE="${build_dir}/ExerciseTest.lean" \
     "${out}/ExerciseTest" > /dev/null 2> "${out}/tests.stderr"
 
-# A constant that is still `sorry` stops the program as it starts, before any test runs.
-# `lake test` would report the `sorry` warnings of the first compile, so report them here.
+# A constant that is still `sorry` stops the program as it starts, before any test runs. LeanTest
+# notices that and reports the errors of the strict compile, as `lake test` does; this only
+# covers a test program that could not check.
 if [ ! -f "${output_dir}/results.json" ] && ${unfinished} \
     && grep -q "executed 'sorry'" "${out}/tests.stderr"; then
     report_errors "${strict_output}" && exit 0
 fi
 [ -f "${output_dir}/results.json" ] || exit 1
 
-# An unfinished solution must not pass. If no test failed, report the `sorry` warnings of the
-# first compile as errors, as `lake --wfail test` would.
+# An unfinished solution must not pass. LeanTest reports the errors of the strict compile when
+# every test passed; this only covers a test program that could not ask.
 if ${unfinished} && [ "$(jq -r '.status' "${output_dir}/results.json")" = "pass" ]; then
     rm -f "${output_dir}/results.json"
     report_errors "${strict_output}" && exit 0

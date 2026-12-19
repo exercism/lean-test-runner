@@ -294,6 +294,13 @@ private def axiomVerdicts (output : String) : List (String × Bool) :=
 /-- Where `lake build` puts the compiled modules of a package, from the folder of the package. -/
 private def lakeLibDir : System.FilePath := ".lake" / "build" / "lib" / "lean"
 
+/-- `lake test` and the test runner set `LEAN_PATH`. A test program that is started by hand
+    finds the solution where lake built it. -/
+private def leanPathEnv : IO (Array (String × Option String)) := do
+  if (← IO.getEnv "LEAN_PATH").isNone && (← System.FilePath.pathExists lakeLibDir) then
+    return #[("LEAN_PATH", some lakeLibDir.toString)]
+  else return #[]
+
 /-- Run Lean on `source`, and return what it printed. -/
 private def runLean (source : String) : IO String := do
   let (handle, path) ← IO.FS.createTempFile
@@ -304,13 +311,7 @@ private def runLean (source : String) : IO String := do
     handle.putStr source
     handle.flush
     let lean := (← IO.getEnv leanVar).getD "lean"
-    -- `lake test` and the test runner set `LEAN_PATH`. A test program that is started by hand
-    -- finds the solution where lake built it.
-    let env :=
-      if (← IO.getEnv "LEAN_PATH").isNone && (← System.FilePath.pathExists lakeLibDir) then
-        #[("LEAN_PATH", some lakeLibDir.toString)]
-      else #[]
-    let output ← IO.Process.output { cmd := lean, args := #[path.toString], env := env }
+    let output ← IO.Process.output { cmd := lean, args := #[path.toString], env := ← leanPathEnv }
     removeFile
     return output.stdout
   catch e =>
@@ -888,16 +889,108 @@ private def runTestsIsolated (context : RunContext) (suites : List TestSuite) : 
 
 When every test passed and the solution is still unfinished, the run must not end with
 "ALL TESTS PASSED". That happens when a file of the solution still has a `sorry` (in a declaration
-that no test uses, or because Lean could not be asked), and when a declaration that depends on
-`sorry` is named by the test file outside its tests, as in a `theorem` that checks a proof.
-The summary then names those files and declarations.
+that no test uses), and when a declaration that depends on `sorry` is named by the test file
+outside its tests, as in a `theorem` that checks a proof.
+
+The run then reports what `lake build` would say with `sorry` counted as an error: one
+`error: File.lean:3:4: declaration uses `sorry`` line for each declaration, from the compiler
+itself, so `admit` and `stop` count too. Lean compiles the files of the solution again for this,
+with `-DwarningAsError=true`. The test runner already did that compile (see `bin/fast-run.sh`)
+and names its errors in `LEANTEST_COMPILE_ERRORS`, so there they are not computed twice.
+`results.json` gets the errors as an error, and `lake test` prints the same lines, so the
+student reads the same message in both places.
+
+The same goes for a definition without parameters, such as `def total : Nat := sorry`. A compiled
+program computes it as it starts, before any test, and executing the `sorry` stops the program.
+No test can run, so the run reports the same errors instead. To notice this, the first process
+starts the test program once more, before the solution's definitions are computed, and checks
+whether that copy gets through its start (see "A definition that stops the start" below).
+
+Lean is asked only when it may find something, as above: whenever `LEAN` is set, and else while a
+file of the solution has the word `sorry`.
 -/
+
+/-- Names the file in which the test runner put the errors of its strict compile of the solution. -/
+def compileErrorsVar : String := "LEANTEST_COMPILE_ERRORS"
+
+/-- Set in the copy of the test program that only checks that the program can start. -/
+def startCheckVar : String := "LEANTEST_START_CHECK"
+
+/-- Whether the code of a source has `admit` or `stop`, which are other ways to write `sorry`. -/
+def mayHideSorry (source : String) : Bool :=
+  let code := String.ofList (codeOnly source.toList)
+  mentionsName code "admit" || mentionsName code "stop"
+
+/-- Split `File.lean:3:4: error: text` into the position, the severity and the text. -/
+private def messageHeader? (line : String) : Option (String × String × String) :=
+  match line.splitOn ": " with
+  | position :: severity :: rest =>
+    let parts := position.splitOn ":"
+    let isNumber (s : String) := !s.isEmpty && s.all Char.isDigit
+    if !position.contains ' ' && parts.length == 3 && parts[0]!.endsWith ".lean"
+        && isNumber parts[1]! && isNumber parts[2]!
+        && ["error", "warning", "info"].any (fun (s : String) => severity.startsWith s) then
+      some (position, severity, String.intercalate ": " rest)
+    else none
+  | _ => none
+
+/-- The errors in Lean's output, each written as `lake` writes them: `error: File.lean:3:4: text`.
+    Warnings and information, such as what an `#eval` printed, are left out. -/
+def leanErrors (output : String) : String :=
+  let step (state : Array String × Bool) (line : String) : Array String × Bool :=
+    let (kept, keep) := state
+    match messageHeader? line with
+    | some (position, severity, text) =>
+      if severity.startsWith "error" then (kept.push s!"error: {position}: {text}", true)
+      else (kept, false)
+    | none => (if keep then kept.push line else kept, keep)
+  let lines := ((output.splitOn "\n").foldl step (#[], false)).1.toList
+  String.intercalate "\n" (lines.reverse.dropWhile (· == "")).reverse
+
+/-- What a strict compile of the solution reports, as `lake build` does when every warning is an
+    error: the errors in the files of the solution that have a `sorry`, `admit` or `stop`. -/
+def solutionCompileErrors : IO String := do
+  if let some path ← IO.getEnv compileErrorsVar then
+    if let some errors ← (try some <$> IO.FS.readFile path catch _ => pure none) then
+      return errors
+  let (_, files) ← sourceFiles
+  let lean := (← IO.getEnv leanVar).getD "lean"
+  let env ← leanPathEnv
+  let mut errors : Array String := #[]
+  for file in files do
+    let source ← try IO.FS.readFile file catch _ => pure ""
+    if usesSorry source || mayHideSorry source then
+      let output ← try
+          let out ← IO.Process.output { cmd := lean, args := #["-DwarningAsError=true", file], env := env }
+          pure (out.stdout ++ out.stderr)
+        catch _ => pure ""
+      let fileErrors := leanErrors output
+      if fileErrors != "" then
+        errors := errors.push fileErrors
+  return String.intercalate "\n" errors.toList
+
+/-- Whether a file of the solution has `admit` or `stop`. -/
+private def solutionMayHideSorry : IO Bool := do
+  return (← solutionSources).any mayHideSorry
+
+/-- If the runner set `EXERCISM_OUTPUT_DIR`, write a `results.json` there that reports `message`
+    as an error. -/
+def writeErrorResult (message : String) : IO Unit := do
+  match (← IO.getEnv "EXERCISM_OUTPUT_DIR") with
+  | none => pure ()
+  | some outputDir =>
+    IO.FS.createDirAll outputDir
+    IO.FS.writeFile s!"{outputDir}/results.json" (Json.object [
+      s!"\"version\": 3",
+      s!"\"status\": \"error\"",
+      s!"\"message\": {Json.str (Json.truncate message 65535)}"
+    ])
 
 /-- Print test summary.
     `unfinished` names the files that still use `sorry`, and `unfinishedNames` the declarations
     named by the test file that still depend on `sorry` (see above). -/
 def printSummary (stats : TestStats) (unfinished : List String := [])
-    (unfinishedNames : List String := []) : IO Unit := do
+    (unfinishedNames : List String := []) (compileErrors : String := "") : IO Unit := do
   IO.println ""
   IO.println s!"{boldColor}Test Summary:{resetColor}"
   IO.println s!"  Total:  {stats.total}"
@@ -910,11 +1003,16 @@ def printSummary (stats : TestStats) (unfinished : List String := [])
 
   if stats.failed > 0 || stats.errored > 0 then
     IO.println s!"\n{redColor}FAILED{resetColor}"
-  else if !unfinished.isEmpty || !unfinishedNames.isEmpty then
+  else if !unfinished.isEmpty || !unfinishedNames.isEmpty || compileErrors != "" then
     IO.println s!"\n{yellowColor}NOT FINISHED{resetColor}"
   else
     IO.println s!"\n{greenColor}ALL TESTS PASSED{resetColor}"
   let allPassed := stats.failed == 0 && stats.errored == 0
+  if allPassed && compileErrors != "" then
+    -- What the test runner reports in this case (see above).
+    IO.println s!"{yellowColor}{compileErrors}{resetColor}"
+    IO.println "Replace every `sorry` to finish the solution."
+    return
   -- A failed test has already named the declaration it was waiting for.
   if allPassed then
     for name in unfinishedNames do
@@ -1114,6 +1212,9 @@ def writeResultsIfRequested (results : List TestResult) : IO Unit := do
 /-- Run the test suites as `runTestSuites` does. Also returns whether the solution is finished:
     no file of it has a `sorry`, and no declaration named by the test file depends on one. -/
 private def runTestSuitesChecked (suites : List TestSuite) : IO (List TestResult × Bool) := do
+  if (← IO.getEnv startCheckVar).isSome then
+    -- The program got through its start (see "A definition that stops the start" below).
+    return ([], true)
   let context ← RunContext.load
   if let (some first, some logPath) := (← IO.getEnv workerFromVar, ← IO.getEnv workerLogVar) then
     runWorker context suites (first.toNat?.getD 0) logPath
@@ -1123,10 +1224,20 @@ private def runTestSuitesChecked (suites : List TestSuite) : IO (List TestResult
   let allResults ← attachEvalOutputs allResults context.testCode
   let stats := allResults.foldl (fun s r => s.addResult r.status) TestStats.empty
   let unfinishedFiles ← filesWithSorry
-  printSummary stats unfinishedFiles context.unfinished
-  let roots := ((← solutionSources).flatMap namespaceRoots).eraseDups
-  writeResultsWith allResults (context.testCode.map fun (name, code) => (name, displayTestCode roots code))
-  return (allResults, unfinishedFiles.isEmpty && context.unfinished.isEmpty)
+  -- See "`sorry` left in the solution" above.
+  let allPassed := allResults.all (·.status == .pass)
+  let maybeUnfinished := !unfinishedFiles.isEmpty || !context.unfinished.isEmpty
+  let compileErrors ←
+    if allPassed && (← IO.getEnv leanVar).isSome && (maybeUnfinished || (← solutionMayHideSorry)) then
+      solutionCompileErrors
+    else pure ""
+  printSummary stats unfinishedFiles context.unfinished compileErrors
+  if compileErrors != "" then
+    writeErrorResult compileErrors
+  else
+    let roots := ((← solutionSources).flatMap namespaceRoots).eraseDups
+    writeResultsWith allResults (context.testCode.map fun (name, code) => (name, displayTestCode roots code))
+  return (allResults, !maybeUnfinished && compileErrors == "")
 
 /-- Run multiple test suites, print a summary.
     If the proper env vars are set, write `results.json`.
@@ -1140,5 +1251,35 @@ def runTestSuites (suites : List TestSuite) : IO (List TestResult) := do
 def runTestSuitesWithExitCode (suites : List TestSuite) : IO UInt32 := do
   let (results, finished) ← runTestSuitesChecked suites
   return if results.any (fun r => r.status != .pass) || !finished then 1 else 0
+
+/-!
+## A definition that stops the start
+
+A compiled program computes its definitions without parameters as it starts, module by module,
+in the order of the imports. The test file imports LeanTest first, so this runs before any
+definition of the solution is computed. It starts the test program once more, with
+`LEANTEST_START_CHECK` set: that copy computes every definition and then stops at once (see
+`runTestSuitesChecked`). If it stopped at a `sorry` instead, no test can run here either, and the
+run reports what the compiler says about the `sorry` (see "`sorry` left in the solution").
+
+`builtin_initialize` runs only in the compiled program, not when Lean imports LeanTest to compile
+the tests. It does nothing in a worker, and when Lean is not asked about `sorry` at all.
+-/
+builtin_initialize do
+  if (← IO.getEnv startCheckVar).isSome || (← IO.getEnv workerFromVar).isSome then
+    return
+  if (← IO.getEnv leanVar).isNone && (← filesWithSorry).isEmpty then
+    return
+  let check ← try
+      some <$> IO.Process.output
+        { cmd := (← IO.appPath).toString, env := #[(startCheckVar, some "1")], stdin := .null }
+    catch _ => pure none
+  let some check := check | return
+  if check.exitCode != 0 && (check.stderr.splitOn "\n").contains sorryPanic then
+    let errors ← solutionCompileErrors
+    let message := if errors == "" then sorryPanic else errors
+    IO.eprintln message
+    writeErrorResult message
+    IO.Process.exit 1
 
 end LeanTest
