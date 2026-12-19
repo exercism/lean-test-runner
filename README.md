@@ -67,8 +67,8 @@ A test of a proof is shown as `example : statement := proof`, and a test of any 
 The platform stops a run after 20 seconds. Before that:
 
 - A test that has not finished after 3 seconds is stopped and reported as an error that asks about a loop that never ends. The tests after it still run.
-- The tests together get the time left until 17 seconds into the run. Tests that are left when it runs out are reported as not run.
-- A solution that is still compiling after 8 seconds (an `#eval` that never ends) is reported as an error that says so.
+- The tests together get the time left until 18 seconds into the run, and at least 3 seconds. Tests that are left when it runs out are reported as not run.
+- A solution that is still compiling after 14 seconds (an `#eval` that never ends) is reported as an error that says so. A big solution can take 9 seconds to compile on a slow machine, so the limit is generous.
 
 The section "Time limits" of `vendor/LeanTest/Test.lean` explains how this works.
 

@@ -818,7 +818,7 @@ private def timedOutResult (testCase : TestCase) (limit : Nat) : TestResult :=
 /-- The result of a test that did not run because the time for the tests was used up. -/
 private def notRunResult (testCase : TestCase) : TestResult :=
   { description := testCase.description, status := .error, taskId := testCase.taskId
-    message := some "This test did not run, because an earlier test that did not finish used up the time for the tests." }
+    message := some "This test did not run, because the time for running the tests ran out." }
 
 /-- Run the tests from position `first` on in worker processes, starting a new worker after each
     test that stops one. If no worker can be started, the tests run in this process. -/

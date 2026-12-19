@@ -39,7 +39,10 @@ set -o pipefail
 # The platform stops a run after 20 seconds. The solution's compile and the tests get limits
 # of their own, so that a solution that never ends gets a message that says what happened.
 start_ms=$(date +%s%3N)
-compile_limit=8
+# The compile limit is generous: on a slow machine a big solution can take 9 seconds to
+# compile (measured for practice exercises at a quarter of a CPU), and the limit must only
+# catch a compile that would never end.
+compile_limit=14
 
 build_dir="$1"
 output_dir="$2"
@@ -173,10 +176,10 @@ if ${unfinished}; then
 else
     unset LEAN
 fi
-# The tests get the time that is left, keeping 3 seconds for the rest of the run.
+# The tests get the time that is left until 18 seconds into the run, and at least 3 seconds.
 # A single test may take 3 seconds (see "Time limits" in vendor/LeanTest/Test.lean).
-tests_limit=$(( 17000 - ($(date +%s%3N) - start_ms) ))
-[ "${tests_limit}" -lt 1000 ] && tests_limit=1000
+tests_limit=$(( 18000 - ($(date +%s%3N) - start_ms) ))
+[ "${tests_limit}" -lt 3000 ] && tests_limit=3000
 export LEANTEST_TOTAL_TIME_LIMIT="${tests_limit}"
 
 # LEANTEST_EVAL_OUTPUT names the file with what the solution's commands printed while it compiled.
