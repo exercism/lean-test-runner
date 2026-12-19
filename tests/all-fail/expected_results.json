@@ -1,13 +1,1 @@
-{
-  "version": 3,
-  "status": "fail",
-  "message": null,
-  "tests": [
-    {
-      "name": "Say Hi!",
-      "status": "fail",
-      "message": "Expected: \"Hello, World!\"\nActual: \"Goodbye, World!\"",
-      "test_code": "return assertEqual \"Hello, World!\" HelloWorld.hello"
-    }
-  ]
-}
+{"version": 3, "status": "fail", "message": null, "tests": [{"name": "Say Hi!", "status": "fail", "message": "Expected: \"Hello, World!\"\nActual: \"Goodbye, World!\"", "test_code": "#eval hello\n-- expected: \"Hello, World!\""}]}

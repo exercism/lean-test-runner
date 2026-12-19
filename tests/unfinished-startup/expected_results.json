@@ -1,0 +1,5 @@
+{
+  "version": 3,
+  "status": "error",
+  "message": "error: Lasagna.lean:3:4: declaration uses `sorry`"
+}
