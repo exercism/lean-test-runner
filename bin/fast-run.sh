@@ -70,7 +70,10 @@ report_errors () {
         keep { print }
     ' | sed -E 's/^([^: ]+\.lean:[0-9]+:[0-9]+): error(\([^)]*\))?: /error: \1: /')
     [ -n "${errors}" ] || return 1
-    jq -n --arg msg "${errors}" '{version: 3, status: "error", message: $msg}' > "${output_dir}/results.json"
+    # The message goes through stdin, not an argument, which has a size limit. The interface
+    # limits it to 65535 characters.
+    printf '%s' "${errors}" | head -c 65535 | jq -Rs '{version: 3, status: "error", message: .}' \
+        > "${output_dir}/results.json"
 }
 
 # Run lean on a module, with lean's arguments after the module's name, and put what it printed
@@ -88,8 +91,9 @@ run_lean () {
     fi
     local status=0
     lean_output=$("${toolchain}/bin/lean" --json "$@" 2>&1) || status=$?
+    # Only the start of a long message is kept: a test shows at most 500 characters of output.
     printf '%s\n' "${lean_output}" | jq -rR 'fromjson? | objects
-        | select(.severity == "information") | [.fileName, .pos.line, .data] | @tsv' > "${eval_output}"
+        | select(.severity == "information") | [.fileName, .pos.line, .data[0:2000]] | @tsv' > "${eval_output}"
     lean_output=$(printf '%s\n' "${lean_output}" | jq -rR '(try fromjson catch null) as $m
         | if ($m | type) != "object" then .
           elif $m.severity == "information" then empty

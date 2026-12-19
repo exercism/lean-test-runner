@@ -400,7 +400,7 @@ Exercism shows at most 500 characters of a test's output, so longer output is cu
 
 /-- Set by the test runner: a file with the messages of the solution's compile, one per line,
     `file<TAB>line<TAB>message`, with tabs, newlines and backslashes escaped as `\t`, `\n`, `\\`
-    (what `jq`'s `@tsv` writes). -/
+    (what `jq`'s `@tsv` writes). The runner keeps only the start of a long message. -/
 def evalOutputVar : String := "LEANTEST_EVAL_OUTPUT"
 
 /-- The most characters of output that Exercism shows for a test. -/
@@ -416,12 +416,35 @@ def truncateOutput (output : String) : String :=
 private def dropFinalNewline (s : String) : String :=
   if s.endsWith "\n" then String.ofList (s.toList.dropLast) else s
 
+/-- The most bytes of a test's output that are kept: enough for `maxOutputLength` characters of
+    any kind. A test that prints more is cut there, so that printing in a long loop costs neither
+    memory nor time. -/
+def maxOutputBytes : Nat := 4 * maxOutputLength + 16
+
+/-- A stream that keeps the first `maxOutputBytes` bytes written to it in `kept`. -/
+private def boundedStream (kept : IO.Ref ByteArray) : IO.FS.Stream :=
+  let write (bytes : ByteArray) : IO Unit := do
+    let current ← kept.get
+    if current.size < maxOutputBytes then
+      kept.set (current ++ bytes.extract 0 (maxOutputBytes - current.size))
+  { flush := pure ()
+    read := fun _ => pure ByteArray.empty
+    write := write
+    getLine := pure ""
+    putStr := fun text => write text.toUTF8
+    isTty := pure false }
+
+/-- The text of `bytes`, which may end in the middle of a character. -/
+private def decodePrefix (bytes : ByteArray) : String :=
+  let attempt (drop : Nat) := String.fromUTF8? (bytes.extract 0 (bytes.size - drop))
+  ((attempt 0).orElse fun _ => (attempt 1).orElse fun _ => (attempt 2).orElse fun _ => attempt 3).getD ""
+
 /-- Run `action ()` with stdout and stderr written to a buffer. Returns its result, or the error it
-    threw, and what it printed. `action` is called only once the streams are switched, so that
-    everything it computes is computed while they are. -/
+    threw, and what it printed (at most `maxOutputBytes` bytes of it). `action` is called only once
+    the streams are switched, so that everything it computes is computed while they are. -/
 def captureOutput (action : Unit → IO α) : IO (Except IO.Error α × String) := do
-  let buffer ← IO.mkRef ({} : IO.FS.Stream.Buffer)
-  let stream := IO.FS.Stream.ofBuffer buffer
+  let kept ← IO.mkRef ByteArray.empty
+  let stream := boundedStream kept
   let oldOut ← IO.setStdout stream
   let oldErr ← IO.setStderr stream
   let result ← try
@@ -431,8 +454,7 @@ def captureOutput (action : Unit → IO α) : IO (Except IO.Error α × String) 
       pure (Except.error e)
   let _ ← IO.setStdout oldOut
   let _ ← IO.setStderr oldErr
-  let printed := (String.fromUTF8? (← buffer.get).data).getD ""
-  return (result, printed)
+  return (result, decodePrefix (← kept.get))
 
 /-- What one command of the solution printed while Lean compiled it. -/
 structure EvalOutput where
