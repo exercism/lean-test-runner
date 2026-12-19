@@ -13,6 +13,19 @@
 # Exits with 1 on anything unexpected (a compile error, a warning, a crash), so that
 # bin/run.sh can run `lake test` and report the error exactly as before.
 
+# Unfinished solutions:
+# A solution whose only problem is that some declarations still use `sorry` is built and
+# tested all the same, so that a student gets the results of the tasks they have finished.
+# Any other warning is still an error. Three things keep `sorry` from ever counting as a pass:
+# - a test that uses a declaration that depends on `sorry` is reported as failed without being
+#   run (LeanTest finds the names with `#print axioms`, see "Declarations that depend on
+#   `sorry`" in vendor/LeanTest/Test.lean);
+# - a test that reaches a `sorry` in another way stops its worker process, and LeanTest
+#   reports it as failed (see "Worker processes" in vendor/LeanTest/Test.lean);
+# - if every test still passed, this script exits with 1, and `lake test` reports the `sorry`.
+# If an unfinished solution or its tests do not compile for another reason, the errors are
+# reported from here without the `sorry` warnings, which would only hide the real problem.
+
 # Why this is faster:
 # On a machine with a cold page cache, most of a run goes on reading the toolchain
 # from disk. `lake test` links the test executable statically, so the linker reads
@@ -35,6 +48,7 @@ toolchain="${ELAN_HOME:-/usr/local/elan}/toolchains/${toolchain_name}"
 
 out="${build_dir}/.fast-build"
 mkdir -p "${out}"
+rm -f "${output_dir}/results.json"
 cd "${build_dir}" || exit 1
 
 # LeanTest was built at image build. Its .olean files are only read, so they can be used in place.
@@ -47,6 +61,18 @@ cflags=(
     -nostdinc -isystem "${toolchain}/include/clang" -O3 -DNDEBUG -DLEAN_EXPORTING
 )
 
+# Write a results.json that reports the errors in lean's output ($1), in the format
+# bin/run.sh gives the errors of `lake test`: "error: Solution.lean:4:2: <message>".
+# Fails if the output has no error.
+report_errors () {
+    errors=$(printf '%s\n' "$1" | awk '
+        /^[^: ]+\.lean:[0-9]+:[0-9]+: (error|warning|info)/ { keep = ($0 ~ /^[^: ]+\.lean:[0-9]+:[0-9]+: error/) }
+        keep { print }
+    ' | sed -E 's/^([^: ]+\.lean:[0-9]+:[0-9]+): error(\([^)]*\))?: /error: \1: /')
+    [ -n "${errors}" ] || return 1
+    jq -n --arg msg "${errors}" '{version: 3, status: "error", message: $msg}' > "${output_dir}/results.json"
+}
+
 # Lake only builds Extra when the solution or the tests import it.
 modules="Solution ExerciseTest"
 if grep -qE '^[[:space:]]*import[[:space:]]+Extra([[:space:]]|$)' Solution.lean ExerciseTest.lean; then
@@ -57,9 +83,27 @@ fi
 # background while lean elaborates the next module, as lake does.
 objects=()
 pids=()
+unfinished=false
 for module in ${modules}; do
-    lean_output=$("${toolchain}/bin/lean" -DwarningAsError=true "${module}.lean" \
-        -o "${out}/${module}.olean" -i "${out}/${module}.ilean" -c "${out}/${module}.c" 2>&1) || exit 1
+    lean_args=("${module}.lean" -o "${out}/${module}.olean" -i "${out}/${module}.ilean" -c "${out}/${module}.c")
+    if ! lean_output=$("${toolchain}/bin/lean" -DwarningAsError=true "${lean_args[@]}" 2>&1); then
+        if [ "${module}" = Solution ] && printf '%s' "${lean_output}" | grep -q 'declaration uses .sorry.'; then
+            # The compiler says that a declaration uses `sorry`, which `admit` and `stop` also do.
+            # Try the solution once more with that warning switched off. Every other
+            # warning is still an error, so this only succeeds for an unfinished solution.
+            if lean_output=$("${toolchain}/bin/lean" -DwarningAsError=true -Dwarn.sorry=false "${lean_args[@]}" 2>&1); then
+                unfinished=true
+            else
+                report_errors "${lean_output}" && exit 0
+                exit 1
+            fi
+        elif ${unfinished} && [ "${module}" = ExerciseTest ]; then
+            report_errors "${lean_output}" && exit 0
+            exit 1
+        else
+            exit 1
+        fi
+    fi
     # lake --wfail fails on any warning, so leave anything unusual to lake.
     printf '%s' "${lean_output}" | grep -qE '(^|: )(warning|error):' && exit 1
     ( "${toolchain}/bin/clang" -c -o "${out}/${module}.o" "${out}/${module}.c" "${cflags[@]}" \
@@ -82,8 +126,22 @@ done
 
 # LeanTest.runTestSuites writes results.json to EXERCISM_OUTPUT_DIR once all the tests have run.
 # EXERCISM_TEST_FILE is used to capture `test_code`.
-rm -f "${output_dir}/results.json"
+# For an unfinished solution, LeanTest asks the lean program named by LEAN which names of the
+# test file still depend on `sorry`, as it does under `lake test` on a student's machine.
+# A solution that compiled without a warning has nothing to ask about, and skips that step.
+if ${unfinished}; then
+    export LEAN="${toolchain}/bin/lean"
+else
+    unset LEAN
+fi
 EXERCISM_OUTPUT_DIR="${output_dir}" EXERCISM_TEST_FILE="${build_dir}/ExerciseTest.lean" \
     "${out}/ExerciseTest" > /dev/null 2>&1
 
-[ -f "${output_dir}/results.json" ]
+[ -f "${output_dir}/results.json" ] || exit 1
+
+# An unfinished solution must not pass. If no test failed, leave the report to `lake test`.
+if ${unfinished} && [ "$(jq -r '.status' "${output_dir}/results.json")" = "pass" ]; then
+    rm -f "${output_dir}/results.json"
+    exit 1
+fi
+exit 0
