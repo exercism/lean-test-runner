@@ -1,0 +1,5 @@
+{
+  "version": 3,
+  "status": "error",
+  "message": "Lean was still checking your solution after 8 seconds, so it was stopped.\nIs there an #eval that never ends, or a proof that takes too long to check?"
+}

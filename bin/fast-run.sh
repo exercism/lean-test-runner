@@ -36,6 +36,11 @@
 
 set -o pipefail
 
+# The platform stops a run after 20 seconds. The solution's compile and the tests get limits
+# of their own, so that a solution that never ends gets a message that says what happened.
+start_ms=$(date +%s%3N)
+compile_limit=8
+
 build_dir="$1"
 output_dir="$2"
 runner_dir=/opt/test-runner
@@ -90,7 +95,13 @@ run_lean () {
         return
     fi
     local status=0
-    lean_output=$("${toolchain}/bin/lean" --json "$@" 2>&1) || status=$?
+    lean_output=$(timeout "${compile_limit}" "${toolchain}/bin/lean" --json "$@" 2>&1) || status=$?
+    if [ "${status}" = 124 ]; then
+        # The solution was still compiling: an #eval that never ends, or a very slow proof.
+        printf 'Lean was still checking your solution after %s seconds, so it was stopped.\nIs there an #eval that never ends, or a proof that takes too long to check?' \
+            "${compile_limit}" | jq -Rs '{version: 3, status: "error", message: .}' > "${output_dir}/results.json"
+        exit 0
+    fi
     # Only the start of a long message is kept: a test shows at most 500 characters of output.
     printf '%s\n' "${lean_output}" | jq -rR 'fromjson? | objects
         | select(.severity == "information") | [.fileName, .pos.line, .data[0:2000]] | @tsv' > "${eval_output}"
@@ -162,6 +173,12 @@ if ${unfinished}; then
 else
     unset LEAN
 fi
+# The tests get the time that is left, keeping 3 seconds for the rest of the run.
+# A single test may take 3 seconds (see "Time limits" in vendor/LeanTest/Test.lean).
+tests_limit=$(( 17000 - ($(date +%s%3N) - start_ms) ))
+[ "${tests_limit}" -lt 1000 ] && tests_limit=1000
+export LEANTEST_TOTAL_TIME_LIMIT="${tests_limit}"
+
 # LEANTEST_EVAL_OUTPUT names the file with what the solution's commands printed while it compiled.
 if [ -s "${eval_output}" ]; then
     export LEANTEST_EVAL_OUTPUT="${eval_output}"

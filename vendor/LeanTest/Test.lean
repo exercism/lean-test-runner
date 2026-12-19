@@ -733,10 +733,44 @@ private def stoppedResult (testCase : TestCase) (stderr : List String) : TestRes
     { description := testCase.description, status := .error, taskId := testCase.taskId
       message := some (if details == "" then "The test stopped the program." else s!"The test stopped the program:\n{details}") }
 
-/-- Start a worker for the tests from position `first` on and wait for it.
-    Returns the lines the worker wrote to stderr, or `none` if no worker could be started. -/
-private def startWorker (context : RunContext) (first : Nat) (logPath : System.FilePath) :
-    IO (Option (List String)) := do
+/-!
+### Time limits
+
+A test that never ends (a loop, or a recursion that never reaches its base case) would hold up
+every test after it, and on the website the whole run would end with the platform's time-out.
+So the first process watches its worker: a test that has not finished after
+`LEANTEST_TEST_TIME_LIMIT` milliseconds (3000 by default) stops the worker, and is reported with
+a message that says why. A new worker carries on with the next test. The test runner also sets
+`LEANTEST_TOTAL_TIME_LIMIT`, the time left for all the tests within the platform's limit: once it
+is used up, the tests that are left are reported as not run.
+-/
+
+/-- Set to the most milliseconds that one test may take. -/
+def testTimeLimitVar : String := "LEANTEST_TEST_TIME_LIMIT"
+
+/-- Set to the most milliseconds that all the tests together may take. -/
+def totalTimeLimitVar : String := "LEANTEST_TOTAL_TIME_LIMIT"
+
+private def defaultTestTimeLimit : Nat := 3000
+
+private def envMs (name : String) : IO (Option Nat) := do
+  return (← IO.getEnv name).bind (·.trimAscii.copy.toNat?)
+
+/-- How a worker ended. -/
+private inductive WorkerEnd where
+  /-- It exited by itself, and wrote these lines to stderr. -/
+  | exited (stderr : List String)
+  /-- It was stopped because a test took longer than `limit` milliseconds. -/
+  | stopped (limit : Nat)
+
+private def splitLines (text : String) : List String :=
+  (text.splitOn "\n").map fun line => String.ofList (line.toList.filter (· != '\r'))
+
+/-- Start a worker for the tests from position `first` on and wait for it, stopping it once one
+    test has run for `testLimit` milliseconds, or once `deadline` (in `IO.monoMsNow` time) has
+    passed. Returns `none` if no worker could be started. -/
+private def startWorker (context : RunContext) (first : Nat) (logPath : System.FilePath)
+    (testLimit : Nat) (deadline : Option Nat) : IO (Option WorkerEnd) := do
   try
     IO.FS.writeFile logPath ""
     let worker ← IO.Process.spawn {
@@ -745,23 +779,63 @@ private def startWorker (context : RunContext) (first : Nat) (logPath : System.F
                (unfinishedVar, some (String.intercalate " " context.unfinished))]
       stdout := .inherit
       stderr := .piped }
-    let stderr := (String.fromUTF8? (← worker.stderr.readBinToEnd)).getD ""
-    let _ ← worker.wait
-    return some ((stderr.splitOn "\n").map fun line => String.ofList (line.toList.filter (· != '\r')))
+    let stderr ← IO.asTask worker.stderr.readBinToEnd Task.Priority.dedicated
+    -- The worker writes a line to the log after each test, so a log that grows means progress.
+    let mut logSize : UInt64 := 0
+    let mut since ← IO.monoMsNow
+    let mut stoppedAfter : Option Nat := none
+    repeat
+      if (← worker.tryWait).isSome then break
+      IO.sleep 10
+      let now ← IO.monoMsNow
+      let size ← try pure (← logPath.metadata).byteSize catch _ => pure logSize
+      if size != logSize then
+        logSize := size
+        since := now
+      let limit := match deadline with
+        | some d => min testLimit (if d > since then d - since else 0)
+        | none => testLimit
+      if now - since ≥ limit then
+        worker.kill
+        let _ ← worker.wait
+        stoppedAfter := some limit
+        break
+    let text := match ← IO.wait stderr with
+      | .ok bytes => (String.fromUTF8? bytes).getD ""
+      | .error _ => ""
+    match stoppedAfter with
+    | some limit => return some (.stopped limit)
+    | none => return some (.exited (splitLines text))
   catch _ =>
     return none
+
+/-- The result of a test that was stopped after `limit` milliseconds. -/
+private def timedOutResult (testCase : TestCase) (limit : Nat) : TestResult :=
+  let seconds := if limit % 1000 == 0 then s!"{limit / 1000}" else s!"{limit / 1000}.{(limit % 1000) / 100}"
+  { description := testCase.description, status := .error, taskId := testCase.taskId
+    message := some s!"This test was stopped because it did not finish within {seconds} seconds.\nIs there a loop that never ends, or a recursion that never reaches its base case?" }
+
+/-- The result of a test that did not run because the time for the tests was used up. -/
+private def notRunResult (testCase : TestCase) : TestResult :=
+  { description := testCase.description, status := .error, taskId := testCase.taskId
+    message := some "This test did not run, because an earlier test that did not finish used up the time for the tests." }
 
 /-- Run the tests from position `first` on in worker processes, starting a new worker after each
     test that stops one. If no worker can be started, the tests run in this process. -/
 private partial def superviseFrom (context : RunContext) (suites : List TestSuite)
-    (cases : Array TestCase) (logPath : System.FilePath) (first : Nat)
-    (results : Array TestResult) : IO (Array TestResult) := do
+    (cases : Array TestCase) (logPath : System.FilePath) (testLimit : Nat) (deadline : Option Nat)
+    (first : Nat) (results : Array TestResult) : IO (Array TestResult) := do
   if first ≥ cases.size then
     return results
+  if let some d := deadline then
+    if (← IO.monoMsNow) ≥ d then
+      let rest := (cases.extract first cases.size).map notRunResult
+      rest.forM printResult
+      return results ++ rest
   (← IO.getStdout).flush
-  match (← startWorker context first logPath) with
+  match (← startWorker context first logPath testLimit deadline) with
   | none => return results ++ (← runTestsFrom context suites first)
-  | some stderr =>
+  | some ending =>
     let (reported, finished) ← readWorkerLog logPath first
     let mut results := results
     for h : i in [0:reported.size] do
@@ -770,6 +844,9 @@ private partial def superviseFrom (context : RunContext) (suites : List TestSuit
           { description := testCase.description, status := reported[i].1, message := reported[i].2.1
             output := reported[i].2.2, taskId := testCase.taskId }
     let stopped := first + reported.size
+    let stderr := match ending with
+      | .exited lines => lines
+      | .stopped _ => []
     let notes := stderr.filter (fun line => line != "" && (finished || line != sorryPanic))
     unless notes.isEmpty do
       IO.eprintln (String.intercalate "\n" notes)
@@ -777,9 +854,11 @@ private partial def superviseFrom (context : RunContext) (suites : List TestSuit
     | some testCase =>
       if finished then
         return results
-      let result := stoppedResult testCase stderr
+      let result := match ending with
+        | .stopped limit => timedOutResult testCase limit
+        | .exited _ => stoppedResult testCase stderr
       printResult result
-      superviseFrom context suites cases logPath (stopped + 1) (results.push result)
+      superviseFrom context suites cases logPath testLimit deadline (stopped + 1) (results.push result)
     | none => return results
 
 /-- Run every test, each in a worker process when that is possible. -/
@@ -795,8 +874,12 @@ private def runTestsIsolated (context : RunContext) (suites : List TestSuite) : 
   | none => runTestsFrom context suites 0
   | some logPath =>
     let cases := (suites.flatMap (·.tests)).toArray
+    let testLimit := (← envMs testTimeLimitVar).getD defaultTestTimeLimit
+    let deadline ← match (← envMs totalTimeLimitVar) with
+      | some total => pure (some ((← IO.monoMsNow) + total))
+      | none => pure none
     try
-      superviseFrom context suites cases logPath 0 #[]
+      superviseFrom context suites cases logPath testLimit deadline 0 #[]
     finally
       try IO.FS.removeFile logPath catch _ => pure ()
 
@@ -840,6 +923,141 @@ def printSummary (stats : TestStats) (unfinished : List String := [])
     IO.println s!"{yellowColor}{file} still uses `sorry`.{resetColor}"
   if !unfinished.isEmpty && allPassed then
     IO.println "Replace every `sorry` to finish the solution."
+
+/-!
+## The test code shown to the student
+
+Exercism shows each test's `test_code` under "Code Run", and for a concept exercise it is the only
+view of the test that the student gets. A test reads `return assertEqual expected actual`, which
+says more about LeanTest than about the exercise. So `results.json` shows it the way the
+instructions show examples, and without the exercise's namespace, which the student's code is in:
+
+```
+#eval totalMinutes 2 30
+-- expected: 150
+```
+
+`assertTrue` and `assertFalse` are shown the same way, expecting `true` and `false`. A test of a
+proof, `return assertEqual true ((fun (_ : statement) => true) name)`, is shown as
+`example : statement := name`. A test of any other form is shown as it is written.
+-/
+
+private def opener? : Char → Option Char
+  | '(' => some ')' | '[' => some ']' | '{' => some '}' | '⟨' => some '⟩' | '⟪' => some '⟫'
+  | _ => none
+
+private def isCloser (c : Char) : Bool :=
+  c == ')' || c == ']' || c == '}' || c == '⟩' || c == '⟫'
+
+/-- The length of the bracketed group or string literal at the front of `chars`, or `none` if
+    it is not closed. -/
+private partial def groupLength (chars : List Char) : Option Nat :=
+  go chars [] 0
+where
+  go : List Char → List Char → Nat → Option Nat
+    | [], _, _ => none
+    | '"' :: rest, stack, n =>
+      let rec str : List Char → Nat → Option (List Char × Nat)
+        | [], _ => none
+        | '\\' :: _ :: r, k => str r (k + 2)
+        | '"' :: r, k => some (r, k + 1)
+        | _ :: r, k => str r (k + 1)
+      match str rest (n + 1) with
+      | none => none
+      | some (r, k) => if stack.isEmpty then some k else go r stack k
+    | c :: rest, stack, n =>
+      match opener? c with
+      | some close => go rest (close :: stack) (n + 1)
+      | none =>
+        if isCloser c then
+          match stack with
+          | top :: others => if top == c then (if others.isEmpty then some (n + 1) else go rest others (n + 1)) else none
+          | [] => none
+        else if stack.isEmpty then none
+        else go rest stack (n + 1)
+
+/-- Split one argument off the front of `text`: a bracketed group, a string literal, or a word. -/
+private def firstArgument (text : String) : Option (String × String) :=
+  let chars := text.toList.dropWhile (· == ' ')
+  match chars with
+  | [] => none
+  | c :: _ =>
+    let length :=
+      if c == '"' || (opener? c).isSome then groupLength chars
+      else some (chars.takeWhile (fun d => d != ' ')).length
+    length.map fun n =>
+      (String.ofList (chars.take n), String.ofList ((chars.drop n).dropWhile (· == ' ')))
+
+/-- Whether `chars` has, outside brackets and strings, a comma or a ` : ` (a tuple or a type
+    ascription), which need their brackets. -/
+private partial def needsBrackets (chars : List Char) (depth : Nat := 0) : Bool :=
+  match chars with
+  | [] => false
+  | '"' :: rest => needsBrackets (skipStringLiteral rest) depth
+  | ',' :: rest => depth == 0 || needsBrackets rest depth
+  | ' ' :: ':' :: ' ' :: rest => depth == 0 || needsBrackets rest depth
+  | c :: rest =>
+    if (opener? c).isSome then needsBrackets rest (depth + 1)
+    else if isCloser c then needsBrackets rest (depth - 1)
+    else needsBrackets rest depth
+
+/-- `term` without one pair of brackets around the whole of it, where they are not needed. -/
+private def withoutBrackets (term : String) : String :=
+  match term.toList with
+  | '(' :: _ =>
+    if groupLength term.toList == some term.length then
+      let inner := ((term.toList.drop 1).dropLast)
+      if needsBrackets inner then term else String.ofList inner
+    else term
+  | _ => term
+
+/-- `code` without the prefix `Root.` of the names that start with one of `roots`. -/
+partial def withoutNamespaces (code : String) (roots : List String) : String :=
+  String.ofList (go ' ' code.toList)
+where
+  go (previous : Char) : List Char → List Char
+    | [] => []
+    | chars@(c :: rest) =>
+      let prefixed := roots.find? fun root => startsWithChars chars (root ++ ".").toList
+      match prefixed with
+      | some root =>
+        if !(isNameChar previous || previous == '.') then
+          let after := chars.drop (root.length + 1)
+          match after with
+          | d :: _ => if isNameStart d then go '.' after else c :: go c rest
+          | [] => c :: go c rest
+        else c :: go c rest
+      | none => c :: go c rest
+
+/-- The statement and the proof of `(fun (_ : statement) => true) proof`. -/
+private def proofTest? (actual : String) : Option (String × String) := do
+  let (lambda, proof) ← firstArgument actual
+  guard (!proof.isEmpty && lambda.startsWith "(fun (_ : " && lambda.endsWith ") => true)")
+  let inner := String.ofList ((lambda.toList.drop 5).dropLast)   -- `(_ : statement) => true`
+  let (binder, rest) ← firstArgument inner
+  guard (rest == "=> true")
+  let statement := String.ofList ((binder.toList.drop 5).dropLast)
+  return (statement, proof)
+
+/-- The code of a test as the student is shown it. See "The test code shown to the student". -/
+def displayTestCode (roots : List String) (code : String) : String :=
+  let shown : Option String := do
+    let body := code.trimAscii.copy
+    guard (!body.contains '\n' && !body.contains '←')
+    -- `assertTrue x` and `assertFalse x` read as `assertEqual true x` and `assertEqual false x`.
+    let (expected, actual) ←
+      if body.startsWith "return assertEqual " then firstArgument (body.drop "return assertEqual ".length).copy
+      else if body.startsWith "return assertTrue " then some ("true", (body.drop "return assertTrue ".length).copy)
+      else if body.startsWith "return assertFalse " then some ("false", (body.drop "return assertFalse ".length).copy)
+      else none
+    let (actualTerm, after) ← firstArgument actual
+    guard after.isEmpty
+    match expected, proofTest? (withoutBrackets actualTerm) with
+    | "true", some (statement, proof) => return s!"example : {statement} := {proof}"
+    | _, _ => return s!"#eval {withoutBrackets actualTerm}\n-- expected: {withoutBrackets expected}"
+  match shown with
+  | some text => withoutNamespaces text roots
+  | none => code
 
 /-- Build the v3 `results.json` payload for a full run's `TestResult`s.
     `testCode` maps each test's description to its captured source.
@@ -906,7 +1124,8 @@ private def runTestSuitesChecked (suites : List TestSuite) : IO (List TestResult
   let stats := allResults.foldl (fun s r => s.addResult r.status) TestStats.empty
   let unfinishedFiles ← filesWithSorry
   printSummary stats unfinishedFiles context.unfinished
-  writeResultsWith allResults context.testCode
+  let roots := ((← solutionSources).flatMap namespaceRoots).eraseDups
+  writeResultsWith allResults (context.testCode.map fun (name, code) => (name, displayTestCode roots code))
   return (allResults, unfinishedFiles.isEmpty && context.unfinished.isEmpty)
 
 /-- Run multiple test suites, print a summary.

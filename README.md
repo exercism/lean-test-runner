@@ -51,6 +51,27 @@ A `#guard_msgs` that passes prints nothing, and one that fails is a compile erro
 An `#eval` of a declaration that still depends on `sorry` is also a compile error, as it is in Lean.
 The section "Output" of `vendor/LeanTest/Test.lean` explains how this works.
 
+## Test code
+
+Each test's `test_code`, which Exercism shows under "Code Run", is written the way the instructions show examples, without the exercise's namespace:
+
+```lean
+#eval totalMinutes 2 30
+-- expected: 150
+```
+
+A test of a proof is shown as `example : statement := proof`, and a test of any other form as it is written.
+
+## Time limits
+
+The platform stops a run after 20 seconds. Before that:
+
+- A test that has not finished after 3 seconds is stopped and reported as an error that asks about a loop that never ends. The tests after it still run.
+- The tests together get the time left until 17 seconds into the run. Tests that are left when it runs out are reported as not run.
+- A solution that is still compiling after 8 seconds (an `#eval` that never ends) is reported as an error that says so.
+
+The section "Time limits" of `vendor/LeanTest/Test.lean` explains how this works.
+
 ## Run the test runner on a solution using Docker
 
 _This script is provided for testing purposes, as it mimics how test runners run in Exercism's production environment._
