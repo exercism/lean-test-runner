@@ -101,8 +101,8 @@ run_lean () {
     lean_output=$(timeout "${compile_limit}" "${toolchain}/bin/lean" --json "$@" 2>&1) || status=$?
     if [ "${status}" = 124 ]; then
         # The solution was still compiling: an #eval that never ends, or a very slow proof.
-        printf 'Lean was still checking your solution after %s seconds, so it was stopped.\nIs there an #eval that never ends, or a proof that takes too long to check?' \
-            "${compile_limit}" | jq -Rs '{version: 3, status: "error", message: .}' > "${output_dir}/results.json"
+        printf 'Lean was stopped because it took too long to check your solution.\nIs there an #eval that never ends, or a proof that takes too long to check?' \
+            | jq -Rs '{version: 3, status: "error", message: .}' > "${output_dir}/results.json"
         exit 0
     fi
     # Only the start of a long message is kept: a test shows at most 500 characters of output.

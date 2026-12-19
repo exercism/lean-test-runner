@@ -809,11 +809,11 @@ private def startWorker (context : RunContext) (first : Nat) (logPath : System.F
   catch _ =>
     return none
 
-/-- The result of a test that was stopped after `limit` milliseconds. -/
-private def timedOutResult (testCase : TestCase) (limit : Nat) : TestResult :=
-  let seconds := if limit % 1000 == 0 then s!"{limit / 1000}" else s!"{limit / 1000}.{(limit % 1000) / 100}"
+/-- The result of a test that was stopped because it took too long. The message leaves out the
+    limit, which depends on the machine. -/
+private def timedOutResult (testCase : TestCase) : TestResult :=
   { description := testCase.description, status := .error, taskId := testCase.taskId
-    message := some s!"This test was stopped because it did not finish within {seconds} seconds.\nIs there a loop that never ends, or a recursion that never reaches its base case?" }
+    message := some "This test was stopped because it took too long to finish.\nIs there a loop that never ends, or a recursion that never reaches its base case?" }
 
 /-- The result of a test that did not run because the time for the tests was used up. -/
 private def notRunResult (testCase : TestCase) : TestResult :=
@@ -855,7 +855,7 @@ private partial def superviseFrom (context : RunContext) (suites : List TestSuit
       if finished then
         return results
       let result := match ending with
-        | .stopped limit => timedOutResult testCase limit
+        | .stopped _ => timedOutResult testCase
         | .exited _ => stoppedResult testCase stderr
       printResult result
       superviseFrom context suites cases logPath testLimit deadline (stopped + 1) (results.push result)
