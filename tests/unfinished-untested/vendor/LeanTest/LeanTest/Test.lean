@@ -64,6 +64,8 @@ structure TestResult where
   status : TestStatus
   message : Option String -- `none` when `status = .pass`
   taskId : Option Nat
+  /-- What the student's code printed (see "Output" below), if anything. -/
+  output : Option String := none
   deriving Repr
 
 /-- Test statistics -/
@@ -377,13 +379,202 @@ def unfinishedName (context : RunContext) (testCase : TestCase) : Option String 
 
 end RunContext
 
-/-- Print the colored line of a test result. -/
+/-!
+## Output
+
+What the student's code prints is shown with the test that printed it, as the `output` of the test
+in `results.json` and under the test's line in the summary of `lake test`. Two kinds are collected:
+
+- While a test runs, everything written to stdout and stderr: `dbg_trace`, `dbgTrace`, and
+  `IO.println` in an `IO` function. The test's streams are switched to a buffer while it runs.
+  A test that stops its worker (a `sorry`, a stack overflow) loses its output.
+- The messages of `#eval`, `#print`, `#check` and the like in the solution, which Lean prints while it
+  compiles the solution. On the student's machine the editor shows them in place. The test runner
+  collects them (see `bin/fast-run.sh`) and names the file in `LEANTEST_EVAL_OUTPUT`. Each one is
+  shown with the tests that use the declarations the command names, and among those only with the
+  tests of the earliest task. A command that names no tested declaration goes with the tests of the
+  declaration above it, and else with the first test.
+
+Exercism shows at most 500 characters of a test's output, so longer output is cut.
+-/
+
+/-- Set by the test runner: a file with the messages of the solution's compile, one per line,
+    `file<TAB>line<TAB>message`, with tabs, newlines and backslashes escaped as `\t`, `\n`, `\\`
+    (what `jq`'s `@tsv` writes). -/
+def evalOutputVar : String := "LEANTEST_EVAL_OUTPUT"
+
+/-- The most characters of output that Exercism shows for a test. -/
+def maxOutputLength : Nat := 500
+
+private def truncatedNotice : String := "Output was truncated. Please limit to 500 chars."
+
+/-- `output`, cut so that it fits in `maxOutputLength` characters with a note that says so. -/
+def truncateOutput (output : String) : String :=
+  if output.length ≤ maxOutputLength then output
+  else String.ofList (output.toList.take (maxOutputLength - truncatedNotice.length - 1)) ++ "\n" ++ truncatedNotice
+
+private def dropFinalNewline (s : String) : String :=
+  if s.endsWith "\n" then String.ofList (s.toList.dropLast) else s
+
+/-- Run `action ()` with stdout and stderr written to a buffer. Returns its result, or the error it
+    threw, and what it printed. `action` is called only once the streams are switched, so that
+    everything it computes is computed while they are. -/
+def captureOutput (action : Unit → IO α) : IO (Except IO.Error α × String) := do
+  let buffer ← IO.mkRef ({} : IO.FS.Stream.Buffer)
+  let stream := IO.FS.Stream.ofBuffer buffer
+  let oldOut ← IO.setStdout stream
+  let oldErr ← IO.setStderr stream
+  let result ← try
+      let value ← action ()
+      pure (Except.ok value)
+    catch e =>
+      pure (Except.error e)
+  let _ ← IO.setStdout oldOut
+  let _ ← IO.setStderr oldErr
+  let printed := (String.fromUTF8? (← buffer.get).data).getD ""
+  return (result, printed)
+
+/-- What one command of the solution printed while Lean compiled it. -/
+structure EvalOutput where
+  file : String
+  /-- The line of the command, counted from 1. -/
+  line : Nat
+  text : String
+
+/-- The messages that the test runner collected from the compile of the solution, one entry per
+    command, in order. Empty when `LEANTEST_EVAL_OUTPUT` is not set. -/
+def loadEvalOutputs : IO (List EvalOutput) := do
+  let some path := (← IO.getEnv evalOutputVar) | return []
+  let lines ← try IO.FS.lines path catch _ => return []
+  let mut outputs : Array EvalOutput := #[]
+  for line in lines do
+    match line.splitOn "\t" with
+    | [file, lineNo, message] =>
+      let some lineNo := lineNo.toNat? | continue
+      let message := unescapeMessage message
+      match outputs.back? with
+      | some last =>
+        if last.file == file && last.line == lineNo then
+          let sep := if last.text.isEmpty || last.text.endsWith "\n" then "" else "\n"
+          outputs := outputs.pop.push { last with text := last.text ++ sep ++ message }
+        else
+          outputs := outputs.push { file := file, line := lineNo, text := message }
+      | none => outputs := outputs.push { file := file, line := lineNo, text := message }
+    | _ => pure ()
+  return outputs.toList
+where
+  unescapeMessage (s : String) : String :=
+    String.ofList (go s.toList)
+  go : List Char → List Char
+    | [] => []
+    | '\\' :: 'n' :: rest => '\n' :: go rest
+    | '\\' :: 'r' :: rest => '\r' :: go rest
+    | '\\' :: 't' :: rest => '\t' :: go rest
+    | '\\' :: '\\' :: rest => '\\' :: go rest
+    | c :: rest => c :: go rest
+
+/-- Every part of every name in `code`, outside comments and string literals:
+    `Lasagna.remaining x` gives `Lasagna`, `remaining` and `x`. -/
+def nameParts (code : String) : List String :=
+  let chars := codeOnly code.toList
+  let words := (String.ofList chars).split (fun c => !(isNameChar c || c == '.'))
+  (words.toList.flatMap fun word => (word.copy.splitOn ".")).filter fun part =>
+    match part.toList with
+    | c :: _ => isNameStart c
+    | [] => false
+
+private def declarationKeywords : List String :=
+  ["def", "theorem", "abbrev", "structure", "inductive", "class", "opaque", "axiom", "instance"]
+
+/-- The name declared on `line`, if the line starts a declaration: the last part of the name that
+    follows `def`, `theorem` and the like. -/
+def declaredName (line : String) : Option String :=
+  let words := ((String.ofList (codeOnly line.toList)).split (fun c => c == ' ' || c == '\t')).toList.map (·.copy)
+  let words := words.filter (· != "")
+  go words
+where
+  go : List String → Option String
+    | keyword :: name :: rest =>
+      if declarationKeywords.contains keyword then
+        match name.toList with
+        | c :: _ => if isNameStart c then (name.splitOn ".").getLast? else none
+        | [] => none
+      else go (name :: rest)
+    | _ => none
+
+/-- The lines of the command that starts on line `lineNo` (counted from 1): that line and the
+    indented lines after it. -/
+private def commandLines (lines : Array String) (lineNo : Nat) : List String :=
+  match lines[lineNo - 1]? with
+  | none => []
+  | some first =>
+    let rest := (lines.toList.drop lineNo).takeWhile fun line =>
+      line.startsWith " " || line.startsWith "\t"
+    first :: rest
+
+/-- The tests (by position) that an output of the solution's compile goes with. See "Output". -/
+private def evalTargets (sources : List (String × Array String)) (declared : List String)
+    (tests : Array (TestResult × List String)) (eval : EvalOutput) : List Nat :=
+  let lines := (sources.lookup eval.file).getD #[]
+  let named := (nameParts (String.intercalate "\n" (commandLines lines eval.line))).filter declared.contains
+  let usersOf (names : List String) : List Nat :=
+    (List.range tests.size).filter fun i =>
+      match tests[i]? with
+      | some (_, parts) => names.any parts.contains
+      | none => false
+  let candidates :=
+    match usersOf named with
+    | [] =>
+      -- The declaration above the command.
+      let above := ((lines.toList.take eval.line).reverse.findSome? declaredName).toList
+      usersOf above
+    | found => found
+  let earliest := (candidates.filterMap fun i => tests[i]?.bind (·.1.taskId)).min?
+  let candidates := candidates.filter fun i =>
+    match earliest, tests[i]?.bind (·.1.taskId) with
+    | some first, some task => task == first
+    | _, _ => true
+  if candidates.isEmpty && tests.size > 0 then [0] else candidates
+
+/-- Add the output of the solution's compile to the tests it goes with, ahead of what each test
+    printed while it ran. Each command is shown with what it printed under it as comments, in the
+    way the instructions of the exercises show the results of `#eval`. -/
+def attachEvalOutputs (results : List TestResult) (testCode : List (String × String)) :
+    IO (List TestResult) := do
+  let evals ← loadEvalOutputs
+  if evals.isEmpty then
+    return results
+  let files := evals.map (·.file) |>.eraseDups
+  let sources ← files.mapM fun (file : String) => do
+    let source ← try IO.FS.readFile file catch _ => pure ""
+    return (file, (source.splitOn "\n").toArray)
+  let declared := (sources.flatMap fun (_, lines) => lines.toList.filterMap declaredName).eraseDups
+  let tests := results.toArray.map fun result =>
+    (result, nameParts (SourceParser.lookup result.description testCode))
+  let mut extra : Array (List String) := tests.map fun _ => []
+  for eval in evals do
+    let lines := (sources.lookup eval.file).getD #[]
+    let command := commandLines lines eval.line
+    let printed := (dropFinalNewline eval.text).splitOn "\n" |>.map (s!"-- {·}")
+    let block := String.intercalate "\n" (command ++ printed)
+    for i in evalTargets sources declared tests eval do
+      extra := extra.modify i (· ++ [block])
+  return (results.zipIdx).map fun (result, i) =>
+    let blocks := (extra[i]?.getD []) ++ result.output.toList
+    if blocks.isEmpty then result
+    else { result with output := some (String.intercalate "\n" blocks) }
+
+/-- Print the colored line of a test result, and what the test printed. -/
 def printResult (result : TestResult) : IO Unit := do
   match result.status with
   | .pass => IO.println s!"  {greenColor}✓{resetColor} {result.description}"
   | _ =>
     IO.println s!"  {redColor}✗{resetColor} {result.description}"
     IO.println s!"    {redColor}{result.message.getD ""}{resetColor}"
+  if let some output := result.output then
+    IO.println "    Output:"
+    for line in output.splitOn "\n" do
+      IO.println s!"      {line}"
 
 /-- Run a single test, without printing anything.
     Exceptions are caught and returned as a per-test `error`.
@@ -394,12 +585,12 @@ def evalTest (context : RunContext) (testCase : TestCase) : IO TestResult := do
   match context.unfinishedName testCase with
   | some name => return result .fail (some s!"Not finished yet: `{name}` still depends on `sorry`.")
   | none =>
-    try
-      match (← testCase.test ()) with
-      | .success => return result .pass none
-      | .failure msg => return result .fail (some msg)
-    catch e =>
-      return result .error (some (toString e))
+    let (outcome, printed) ← captureOutput testCase.test
+    let output := if printed.isEmpty then none else some (dropFinalNewline printed)
+    match outcome with
+    | .ok .success => return { result .pass none with output := output }
+    | .ok (.failure msg) => return { result .fail (some msg) with output := output }
+    | .error e => return { result .error (some (toString e)) with output := output }
 
 /-- Run a single test, printing a colored result line, and returning a structured `TestResult`.
     Exceptions are caught and returned as a per-test `error`. -/
@@ -479,28 +670,30 @@ private def runWorker (context : RunContext) (suites : List TestSuite) (first : 
     (logPath : String) : IO Unit := do
   let log ← IO.FS.Handle.mk logPath .append
   let report (position : Nat) (result : TestResult) : IO Unit := do
-    log.putStrLn s!"{position}\t{result.status.toReportString}\t{escapeLine (result.message.getD "")}"
+    log.putStrLn s!"{position}\t{result.status.toReportString}\t{escapeLine (result.message.getD "")}\t{escapeLine (result.output.getD "")}"
     log.flush
   let _ ← runTestsFrom context suites first report
   log.putStrLn "done"
   log.flush
 
-/-- What a worker reported: the status and message of each test it finished, in order, and whether
-    it ran to the end. -/
+/-- What a worker reported: the status, message and output of each test it finished, in order, and
+    whether it ran to the end. -/
 private def readWorkerLog (logPath : System.FilePath) (first : Nat) :
-    IO (Array (TestStatus × Option String) × Bool) := do
-  let mut reported : Array (TestStatus × Option String) := #[]
+    IO (Array (TestStatus × Option String × Option String) × Bool) := do
+  let mut reported : Array (TestStatus × Option String × Option String) := #[]
   let mut finished := false
   for line in (← IO.FS.lines logPath) do
     if line == "done" then
       finished := true
     else
       match line.splitOn "\t" with
-      | [position, status, message] =>
+      | [position, status, message, output] =>
         match TestStatus.ofReportString? status with
         | some status =>
           if position.toNat? == some (first + reported.size) then
-            reported := reported.push (status, if status == .pass then none else some (unescapeLine message))
+            let message := if status == .pass then none else some (unescapeLine message)
+            let output := if output.isEmpty then none else some (unescapeLine output)
+            reported := reported.push (status, message, output)
         | none => pure ()
       | _ => pure ()
   return (reported, finished)
@@ -552,7 +745,8 @@ private partial def superviseFrom (context : RunContext) (suites : List TestSuit
     for h : i in [0:reported.size] do
       if let some testCase := cases[first + i]? then
         results := results.push
-          { description := testCase.description, status := reported[i].1, message := reported[i].2, taskId := testCase.taskId }
+          { description := testCase.description, status := reported[i].1, message := reported[i].2.1
+            output := reported[i].2.2, taskId := testCase.taskId }
     let stopped := first + reported.size
     let notes := stderr.filter (fun line => line != "" && (finished || line != sorryPanic))
     unless notes.isEmpty do
@@ -644,6 +838,9 @@ def buildResultsJson (results : List TestResult) (testCode : List (String × Str
       ] ++ (match t.taskId with
             | none => []
             | some n => [s!"\"task_id\": {n}"])
+        ++ (match t.output with
+            | none => []
+            | some output => [s!"\"output\": {str (truncateOutput output)}"])
     object fields
   let topMessage : Option String :=
     match overall with
@@ -683,6 +880,7 @@ private def runTestSuitesChecked (suites : List TestSuite) : IO (List TestResult
     return ([], true)
 
   let allResults := (← runTestsIsolated context suites).toList
+  let allResults ← attachEvalOutputs allResults context.testCode
   let stats := allResults.foldl (fun s r => s.addResult r.status) TestStats.empty
   let unfinishedFiles ← filesWithSorry
   printSummary stats unfinishedFiles context.unfinished

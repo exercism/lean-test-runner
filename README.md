@@ -36,6 +36,21 @@ This is what lets a student of a concept exercise finish task 1, see its tests p
 
 `bin/fast-run.sh`, and the sections "Declarations that depend on `sorry`" and "Worker processes" of `vendor/LeanTest/Test.lean`, explain how this works.
 
+## Output
+
+Each test's `output` in `results.json` holds what the student's code printed, as a student working in Lean sees it:
+
+- What the code printed while the test ran, such as `dbg_trace` or `IO.println`.
+- The output of `#eval` (and `#print`, `#check`) commands in the solution, which Lean prints while it compiles the solution.
+  Each command is shown, with its output under it as comments.
+  It goes with the tests that use the declarations the command names, and among those only with the tests of the earliest task.
+  A command that names no tested declaration goes with the tests of the declaration above it, and else with the first test.
+
+Output longer than 500 characters is cut, as the interface asks.
+A `#guard_msgs` that passes prints nothing, and one that fails is a compile error, as it is for `lake test`.
+An `#eval` of a declaration that still depends on `sorry` is also a compile error, as it is in Lean.
+The section "Output" of `vendor/LeanTest/Test.lean` explains how this works.
+
 ## Run the test runner on a solution using Docker
 
 _This script is provided for testing purposes, as it mimics how test runners run in Exercism's production environment._

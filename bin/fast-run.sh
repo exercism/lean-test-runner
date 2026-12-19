@@ -73,6 +73,30 @@ report_errors () {
     jq -n --arg msg "${errors}" '{version: 3, status: "error", message: $msg}' > "${output_dir}/results.json"
 }
 
+# Run lean on a module, with lean's arguments after the module's name, and put what it printed
+# in lean_output. The solution is compiled with `--json`, which keeps what its commands print
+# (`#eval`, `#print`, `#check`) apart from warnings and errors: lean_output gets only the
+# warnings and errors, in lean's usual format, and the rest goes to the file that LeanTest
+# reads to show it with the tests (see "Output" in vendor/LeanTest/Test.lean).
+eval_output="${out}/eval-output.tsv"
+run_lean () {
+    module="$1"
+    shift
+    if [ "${module}" != Solution ]; then
+        lean_output=$("${toolchain}/bin/lean" "$@" 2>&1)
+        return
+    fi
+    local status=0
+    lean_output=$("${toolchain}/bin/lean" --json "$@" 2>&1) || status=$?
+    printf '%s\n' "${lean_output}" | jq -rR 'fromjson? | objects
+        | select(.severity == "information") | [.fileName, .pos.line, .data] | @tsv' > "${eval_output}"
+    lean_output=$(printf '%s\n' "${lean_output}" | jq -rR '(try fromjson catch null) as $m
+        | if ($m | type) != "object" then .
+          elif $m.severity == "information" then empty
+          else "\($m.fileName):\($m.pos.line):\($m.pos.column): \($m.severity): \($m.data)" end')
+    return ${status}
+}
+
 # Lake only builds Extra when the solution or the tests import it.
 modules="Solution ExerciseTest"
 if grep -qE '^[[:space:]]*import[[:space:]]+Extra([[:space:]]|$)' Solution.lean ExerciseTest.lean; then
@@ -86,12 +110,12 @@ pids=()
 unfinished=false
 for module in ${modules}; do
     lean_args=("${module}.lean" -o "${out}/${module}.olean" -i "${out}/${module}.ilean" -c "${out}/${module}.c")
-    if ! lean_output=$("${toolchain}/bin/lean" -DwarningAsError=true "${lean_args[@]}" 2>&1); then
+    if ! run_lean "${module}" -DwarningAsError=true "${lean_args[@]}"; then
         if [ "${module}" = Solution ] && printf '%s' "${lean_output}" | grep -q 'declaration uses .sorry.'; then
             # The compiler says that a declaration uses `sorry`, which `admit` and `stop` also do.
             # Try the solution once more with that warning switched off. Every other
             # warning is still an error, so this only succeeds for an unfinished solution.
-            if lean_output=$("${toolchain}/bin/lean" -DwarningAsError=true -Dwarn.sorry=false "${lean_args[@]}" 2>&1); then
+            if run_lean "${module}" -DwarningAsError=true -Dwarn.sorry=false "${lean_args[@]}"; then
                 unfinished=true
             else
                 report_errors "${lean_output}" && exit 0
@@ -133,6 +157,12 @@ if ${unfinished}; then
     export LEAN="${toolchain}/bin/lean"
 else
     unset LEAN
+fi
+# LEANTEST_EVAL_OUTPUT names the file with what the solution's commands printed while it compiled.
+if [ -s "${eval_output}" ]; then
+    export LEANTEST_EVAL_OUTPUT="${eval_output}"
+else
+    unset LEANTEST_EVAL_OUTPUT
 fi
 EXERCISM_OUTPUT_DIR="${output_dir}" EXERCISM_TEST_FILE="${build_dir}/ExerciseTest.lean" \
     "${out}/ExerciseTest" > /dev/null 2>&1
