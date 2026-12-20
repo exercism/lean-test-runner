@@ -107,9 +107,12 @@ if [ ! -f "${results_file}" ]; then
         cleaned="No tests were executed"
     fi
     # The message goes through stdin, not an argument, which has a size limit. The interface
-    # limits it to 65535 characters.
-    # This script runs under sh, which has no here-strings, so the message is piped.
-    printf '%s' "${cleaned}" | jq -Rs '.[:65535] | {version: 3, status: "error", message: .}' > "${results_file}"
+    # limits it to 65535 characters, fewer for multibyte characters: in effect 65535 UTF-8 bytes,
+    # cut by jq on whole characters. This script runs under sh, which has no here-strings, so the
+    # message is piped.
+    printf '%s' "${cleaned}" | jq -Rs 'def cut($n): if utf8bytelength <= $n then . else .[:$n]
+            | until(utf8bytelength <= $n; .[:length - ((utf8bytelength - $n + 3) / 4 | floor)]) end;
+        cut(65535) | {version: 3, status: "error", message: .}' > "${results_file}"
 fi
 
 name_student_files

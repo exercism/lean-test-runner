@@ -92,8 +92,11 @@ report_errors () {
     errors=$(format_errors "$1")
     [[ -n "${errors}" ]] || return 1
     # The message goes through stdin, not an argument, which has a size limit. The interface
-    # limits it to 65535 characters. The here-string adds a newline, which rtrimstr takes off.
-    jq -Rs 'rtrimstr("\n")[:65535] | {version: 3, status: "error", message: .}' <<< "${errors}" \
+    # limits it to 65535 characters, fewer for multibyte characters: in effect 65535 UTF-8 bytes.
+    # cut keeps whole characters. The here-string adds a newline, which rtrimstr takes off.
+    jq -Rs 'def cut($n): if utf8bytelength <= $n then . else .[:$n]
+            | until(utf8bytelength <= $n; .[:length - ((utf8bytelength - $n + 3) / 4 | floor)]) end;
+        rtrimstr("\n") | cut(65535) | {version: 3, status: "error", message: .}' <<< "${errors}" \
         > "${output_dir}/results.json"
 }
 
