@@ -55,7 +55,7 @@ runner_dir=/opt/test-runner
 # "leanprover/lean4:<version>" is installed as "leanprover--lean4---<version>".
 toolchain_name=$(sed 's#/#--#; s#:#---#' "${runner_dir}/lean-toolchain")
 toolchain="${ELAN_HOME:-/usr/local/elan}/toolchains/${toolchain_name}"
-[ -x "${toolchain}/bin/lean" ] || exit 1
+[[ -x "${toolchain}/bin/lean" ]] || exit 1
 
 out="${build_dir}/.fast-build"
 mkdir -p "${out}"
@@ -74,19 +74,26 @@ cflags=(
 
 # Print the errors in lean's output ($1), in the format bin/run.sh gives the errors of
 # `lake test`: "error: Solution.lean:4:2: <message>".
+# The image's awk is mawk, which has no gensub(), so the position is cut out with match().
 format_errors () {
-    printf '%s\n' "$1" | awk '
+    awk '
         /^[^: ]+\.lean:[0-9]+:[0-9]+: (error|warning|info)/ { keep = ($0 ~ /^[^: ]+\.lean:[0-9]+:[0-9]+: error/) }
-        keep { print }
-    ' | sed -E 's/^([^: ]+\.lean:[0-9]+:[0-9]+): error(\([^)]*\))?: /error: \1: /'
+        !keep { next }
+        match($0, /^[^: ]+\.lean:[0-9]+:[0-9]+: error(\([^)]*\))?: /) {
+            position = substr($0, 1, RLENGTH)
+            sub(/: error(\([^)]*\))?: $/, "", position)
+            $0 = "error: " position ": " substr($0, RLENGTH + 1)
+        }
+        { print }
+    ' <<< "$1"
 }
 # Write a results.json that reports the errors in lean's output ($1). Fails if it has no error.
 report_errors () {
     errors=$(format_errors "$1")
-    [ -n "${errors}" ] || return 1
+    [[ -n "${errors}" ]] || return 1
     # The message goes through stdin, not an argument, which has a size limit. The interface
-    # limits it to 65535 characters.
-    printf '%s' "${errors}" | head -c 65535 | jq -Rs '{version: 3, status: "error", message: .}' \
+    # limits it to 65535 characters. The here-string adds a newline, which rtrimstr takes off.
+    jq -Rs 'rtrimstr("\n")[:65535] | {version: 3, status: "error", message: .}' <<< "${errors}" \
         > "${output_dir}/results.json"
 }
 
@@ -99,26 +106,28 @@ eval_output="${out}/eval-output.tsv"
 run_lean () {
     module="$1"
     shift
-    if [ "${module}" != Solution ]; then
+    if [[ "${module}" != Solution ]]; then
         lean_output=$("${toolchain}/bin/lean" "$@" 2>&1)
         return
     fi
     local status=0
     lean_output=$(timeout "${compile_limit}" "${toolchain}/bin/lean" --json "$@" 2>&1) || status=$?
-    if [ "${status}" = 124 ]; then
+    if (( status == 124 )); then
         # The solution was still compiling: an #eval that never ends, or a very slow proof.
-        printf 'Lean was stopped because it took too long to check your solution.\nIs there an #eval that never ends, or a proof that takes too long to check?' \
-            | jq -Rs '{version: 3, status: "error", message: .}' > "${output_dir}/results.json"
+        jq -n --arg message $'Lean was stopped because it took too long to check your solution.\nIs there an #eval that never ends, or a proof that takes too long to check?' \
+            '{version: 3, status: "error", message: $message}' > "${output_dir}/results.json"
         exit 0
     fi
     # Only the start of a long message is kept: a test shows at most 500 characters of output.
-    printf '%s\n' "${lean_output}" | jq -rR 'fromjson? | objects
-        | select(.severity == "information") | [.fileName, .pos.line, .data[0:2000]] | @tsv' > "${eval_output}"
-    lean_output=$(printf '%s\n' "${lean_output}" | jq -rR '(try fromjson catch null) as $m
+    jq -rR 'fromjson? | objects
+        | select(.severity == "information") | [.fileName, .pos.line, .data[0:2000]] | @tsv' \
+        <<< "${lean_output}" > "${eval_output}"
+    lean_output=$(jq -rR '(try fromjson catch null) as $m
         | if ($m | type) != "object" then .
           elif $m.severity == "information" then empty
-          else "\($m.fileName):\($m.pos.line):\($m.pos.column): \($m.severity): \($m.data)" end')
-    return ${status}
+          else "\($m.fileName):\($m.pos.line):\($m.pos.column): \($m.severity): \($m.data)" end' \
+        <<< "${lean_output}")
+    return "${status}"
 }
 
 # Lake only builds Extra when the solution or the tests import it.
@@ -135,7 +144,7 @@ unfinished=false
 for module in ${modules}; do
     lean_args=("${module}.lean" -o "${out}/${module}.olean" -i "${out}/${module}.ilean" -c "${out}/${module}.c")
     if ! run_lean "${module}" -DwarningAsError=true "${lean_args[@]}"; then
-        if [ "${module}" = Solution ] && printf '%s' "${lean_output}" | grep -q 'declaration uses .sorry.'; then
+        if [[ "${module}" == Solution ]] && grep -q 'declaration uses .sorry.' <<< "${lean_output}"; then
             # The compiler says that a declaration uses `sorry`, which `admit` and `stop` also do.
             # Try the solution once more with that warning switched off. Every other
             # warning is still an error, so this only succeeds for an unfinished solution.
@@ -146,7 +155,7 @@ for module in ${modules}; do
                 report_errors "${lean_output}" && exit 0
                 exit 1
             fi
-        elif ${unfinished} && [ "${module}" = ExerciseTest ]; then
+        elif ${unfinished} && [[ "${module}" == ExerciseTest ]]; then
             report_errors "${lean_output}" && exit 0
             exit 1
         else
@@ -154,9 +163,9 @@ for module in ${modules}; do
         fi
     fi
     # lake --wfail fails on any warning, so leave anything unusual to lake.
-    printf '%s' "${lean_output}" | grep -qE '(^|: )(warning|error):' && exit 1
+    grep -qE '(^|: )(warning|error):' <<< "${lean_output}" && exit 1
     ( "${toolchain}/bin/clang" -c -o "${out}/${module}.o" "${out}/${module}.c" "${cflags[@]}" \
-        2> "${out}/${module}.clang.log" && [ ! -s "${out}/${module}.clang.log" ] ) &
+        2> "${out}/${module}.clang.log" && [[ ! -s "${out}/${module}.clang.log" ]] ) &
     pids+=($!)
     objects+=("${out}/${module}.o")
 done
@@ -171,7 +180,7 @@ done
     -lc -lc_nonshared -Wl,--as-needed -l:ld.so -Wl,--no-as-needed -lpthread_nonshared \
     -fuse-ld=lld -lleanshared -Wl,-rpath,"${toolchain}/lib/lean" -lm -ldl -pthread \
     > "${out}/link.log" 2>&1 || exit 1
-[ -s "${out}/link.log" ] && exit 1
+[[ -s "${out}/link.log" ]] && exit 1
 
 # LeanTest.runTestSuites writes results.json to EXERCISM_OUTPUT_DIR once all the tests have run.
 # EXERCISM_TEST_FILE is used to capture `test_code`.
@@ -190,11 +199,11 @@ fi
 # The tests get the time that is left until 18 seconds into the run, and at least 3 seconds.
 # A single test may take 3 seconds (see "Time limits" in vendor/LeanTest/Test.lean).
 tests_limit=$(( 18000 - ($(date +%s%3N) - start_ms) ))
-[ "${tests_limit}" -lt 3000 ] && tests_limit=3000
+(( tests_limit < 3000 )) && tests_limit=3000
 export LEANTEST_TOTAL_TIME_LIMIT="${tests_limit}"
 
 # LEANTEST_EVAL_OUTPUT names the file with what the solution's commands printed while it compiled.
-if [ -s "${eval_output}" ]; then
+if [[ -s "${eval_output}" ]]; then
     export LEANTEST_EVAL_OUTPUT="${eval_output}"
 else
     unset LEANTEST_EVAL_OUTPUT
@@ -205,15 +214,15 @@ EXERCISM_OUTPUT_DIR="${output_dir}" EXERCISM_TEST_FILE="${build_dir}/ExerciseTes
 # A constant that is still `sorry` stops the program as it starts, before any test runs. LeanTest
 # notices that and reports the errors of the strict compile, as `lake test` does; this only
 # covers a test program that could not check.
-if [ ! -f "${output_dir}/results.json" ] && ${unfinished} \
+if [[ ! -f "${output_dir}/results.json" && "${unfinished}" == true ]] \
     && grep -q "executed 'sorry'" "${out}/tests.stderr"; then
     report_errors "${strict_output}" && exit 0
 fi
-[ -f "${output_dir}/results.json" ] || exit 1
+[[ -f "${output_dir}/results.json" ]] || exit 1
 
 # An unfinished solution must not pass. LeanTest reports the errors of the strict compile when
 # every test passed; this only covers a test program that could not ask.
-if ${unfinished} && [ "$(jq -r '.status' "${output_dir}/results.json")" = "pass" ]; then
+if ${unfinished} && jq -e '.status == "pass"' "${output_dir}/results.json" > /dev/null; then
     rm -f "${output_dir}/results.json"
     report_errors "${strict_output}" && exit 0
     exit 1

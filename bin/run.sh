@@ -108,7 +108,8 @@ if [ ! -f "${results_file}" ]; then
     fi
     # The message goes through stdin, not an argument, which has a size limit. The interface
     # limits it to 65535 characters.
-    printf '%s' "${cleaned}" | head -c 65535 | jq -Rs '{version: 3, status: "error", message: .}' > "${results_file}"
+    # This script runs under sh, which has no here-strings, so the message is piped.
+    printf '%s' "${cleaned}" | jq -Rs '.[:65535] | {version: 3, status: "error", message: .}' > "${results_file}"
 fi
 
 name_student_files
