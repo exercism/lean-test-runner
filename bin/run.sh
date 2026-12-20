@@ -108,10 +108,14 @@ if [ ! -f "${results_file}" ]; then
     fi
     # The message goes through stdin, not an argument, which has a size limit. The interface
     # limits it to 65535 characters, fewer for multibyte characters: in effect 65535 UTF-8 bytes,
-    # cut by jq on whole characters. This script runs under sh, which has no here-strings, so the
-    # message is piped.
-    printf '%s' "${cleaned}" | jq -Rs 'def cut($n): if utf8bytelength <= $n then . else .[:$n]
-            | until(utf8bytelength <= $n; .[:length - ((utf8bytelength - $n + 3) / 4 | floor)]) end;
+    # cut by jq to the longest run of whole code points that fits. This script runs under sh,
+    # which has no here-strings, so the message is piped.
+    printf '%s' "${cleaned}" | jq -Rs 'def cut($n): if utf8bytelength <= $n then . else .[:$n] as $s
+            | ($s | explode | reduce .[] as $c ({k: 0, b: 0, full: false};
+                if .full then . else
+                  (.b + (if $c < 128 then 1 elif $c < 2048 then 2 elif $c < 65536 then 3 else 4 end)) as $b
+                  | if $b > $n then .full = true else .b = $b | .k += 1 end end) | .k) as $k
+            | $s[:$k] end;
         cut(65535) | {version: 3, status: "error", message: .}' > "${results_file}"
 fi
 
