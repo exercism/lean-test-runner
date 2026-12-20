@@ -767,6 +767,10 @@ private inductive WorkerEnd where
 private def splitLines (text : String) : List String :=
   (text.splitOn "\n").map fun line => String.ofList (line.toList.filter (· != '\r'))
 
+/-- What Lean's runtime writes to stderr when a program crashes: a stack overflow, or a panic
+    such as executing `sorry`. A test's own output goes to a buffer, so only the runtime writes there. -/
+private def crashMarkers : List String := ["Stack overflow detected", "INTERNAL PANIC"]
+
 /-- Start a worker for the tests from position `first` on and wait for it, stopping it once one
     test has run for `testLimit` milliseconds, or once `deadline` (in `IO.monoMsNow` time) has
     passed. Returns `none` if no worker could be started. -/
@@ -804,9 +808,14 @@ private def startWorker (context : RunContext) (first : Nat) (logPath : System.F
     let text := match ← IO.wait stderr with
       | .ok bytes => (String.fromUTF8? bytes).getD ""
       | .error _ => ""
+    let lines := splitLines text
     match stoppedAfter with
-    | some limit => return some (.stopped limit)
-    | none => return some (.exited (splitLines text))
+    -- A worker that crashed may take a while to end, for example while the system writes a
+    -- core dump. What it wrote before it was stopped says it crashed: report that, not a time-out.
+    | some limit =>
+      if lines.any (fun line => crashMarkers.any (line.contains ·)) then return some (.exited lines)
+      else return some (.stopped limit)
+    | none => return some (.exited lines)
   catch _ =>
     return none
 
