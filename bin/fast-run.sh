@@ -55,7 +55,7 @@ runner_dir=/opt/test-runner
 # "leanprover/lean4:<version>" is installed as "leanprover--lean4---<version>".
 toolchain_name=$(sed 's#/#--#; s#:#---#' "${runner_dir}/lean-toolchain")
 toolchain="${ELAN_HOME:-/usr/local/elan}/toolchains/${toolchain_name}"
-[[ -x "${toolchain}/bin/lean" ]] || exit 1
+[ -x "${toolchain}/bin/lean" ] || exit 1
 
 out="${build_dir}/.fast-build"
 mkdir -p "${out}"
@@ -74,17 +74,10 @@ cflags=(
 
 # Print the errors in lean's output ($1), in the format bin/run.sh gives the errors of
 # `lake test`: "error: Solution.lean:4:2: <message>".
-# The image's awk is mawk, which has no gensub(), so the position is cut out with match().
 format_errors () {
-    awk '
+    gawk '
         /^[^: ]+\.lean:[0-9]+:[0-9]+: (error|warning|info)/ { keep = ($0 ~ /^[^: ]+\.lean:[0-9]+:[0-9]+: error/) }
-        !keep { next }
-        match($0, /^[^: ]+\.lean:[0-9]+:[0-9]+: error(\([^)]*\))?: /) {
-            position = substr($0, 1, RLENGTH)
-            sub(/: error(\([^)]*\))?: $/, "", position)
-            $0 = "error: " position ": " substr($0, RLENGTH + 1)
-        }
-        { print }
+        keep { print gensub(/^([^: ]+\.lean:[0-9]+:[0-9]+): error(\([^)]*\))?: /, "error: \\1: ", 1) }
     ' <<< "$1"
 }
 # Write a results.json that reports the errors in lean's output ($1). Fails if it has no error.
@@ -127,14 +120,12 @@ run_lean () {
         exit 0
     fi
     # Only the start of a long message is kept: a test shows at most 500 characters of output.
-    jq -rR 'fromjson? | objects
-        | select(.severity == "information") | [.fileName, .pos.line, .data[0:2000]] | @tsv' \
-        <<< "${lean_output}" > "${eval_output}"
-    lean_output=$(jq -rR '(try fromjson catch null) as $m
+    printf '%s\n' "${lean_output}" | jq -rR 'fromjson? | objects
+        | select(.severity == "information") | [.fileName, .pos.line, .data[0:2000]] | @tsv' > "${eval_output}"
+    lean_output=$(printf '%s\n' "${lean_output}" | jq -rR '(try fromjson catch null) as $m
         | if ($m | type) != "object" then .
           elif $m.severity == "information" then empty
-          else "\($m.fileName):\($m.pos.line):\($m.pos.column): \($m.severity): \($m.data)" end' \
-        <<< "${lean_output}")
+          else "\($m.fileName):\($m.pos.line):\($m.pos.column): \($m.severity): \($m.data)" end')
     return "${status}"
 }
 
@@ -152,7 +143,7 @@ unfinished=false
 for module in ${modules}; do
     lean_args=("${module}.lean" -o "${out}/${module}.olean" -i "${out}/${module}.ilean" -c "${out}/${module}.c")
     if ! run_lean "${module}" -DwarningAsError=true "${lean_args[@]}"; then
-        if [[ "${module}" == Solution ]] && grep -q 'declaration uses .sorry.' <<< "${lean_output}"; then
+        if [ "${module}" = Solution ] && printf '%s' "${lean_output}" | grep -q 'declaration uses .sorry.'; then
             # The compiler says that a declaration uses `sorry`, which `admit` and `stop` also do.
             # Try the solution once more with that warning switched off. Every other
             # warning is still an error, so this only succeeds for an unfinished solution.
@@ -171,9 +162,9 @@ for module in ${modules}; do
         fi
     fi
     # lake --wfail fails on any warning, so leave anything unusual to lake.
-    grep -qE '(^|: )(warning|error):' <<< "${lean_output}" && exit 1
+    printf '%s' "${lean_output}" | grep -qE '(^|: )(warning|error):' && exit 1
     ( "${toolchain}/bin/clang" -c -o "${out}/${module}.o" "${out}/${module}.c" "${cflags[@]}" \
-        2> "${out}/${module}.clang.log" && [[ ! -s "${out}/${module}.clang.log" ]] ) &
+        2> "${out}/${module}.clang.log" && [ ! -s "${out}/${module}.clang.log" ] ) &
     pids+=($!)
     objects+=("${out}/${module}.o")
 done
@@ -188,7 +179,7 @@ done
     -lc -lc_nonshared -Wl,--as-needed -l:ld.so -Wl,--no-as-needed -lpthread_nonshared \
     -fuse-ld=lld -lleanshared -Wl,-rpath,"${toolchain}/lib/lean" -lm -ldl -pthread \
     > "${out}/link.log" 2>&1 || exit 1
-[[ -s "${out}/link.log" ]] && exit 1
+[ -s "${out}/link.log" ] && exit 1
 
 # LeanTest.runTestSuites writes results.json to EXERCISM_OUTPUT_DIR once all the tests have run.
 # EXERCISM_TEST_FILE is used to capture `test_code`.
