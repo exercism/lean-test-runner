@@ -86,9 +86,8 @@ report_errors () {
     [[ -n "${errors}" ]] || return 1
     # The message goes through stdin, not an argument, which has a size limit. The interface
     # limits it to 65535 characters, fewer for multibyte characters: in effect 65535 UTF-8 bytes.
-    # A code point is at most 4 bytes, so 16383 of them always fit. The here-string adds a
-    # newline, which rtrimstr takes off.
-    jq -Rs 'rtrimstr("\n") | .[:16383] | {version: 3, status: "error", message: .}' <<< "${errors}" \
+    # A code point is at most 4 bytes, so 16383 of them always fit.
+    jq -Rs '{version: 3, status: "error", message: .[:16383]}' <<< "${errors}" \
         > "${output_dir}/results.json"
 }
 
