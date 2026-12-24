@@ -1,0 +1,5 @@
+{
+  "version": 3,
+  "status": "error",
+  "message": "error: Lasagna.lean:7:0: ❌️ Docstring on `#guard_msgs` does not match generated message:\n\n- info: 41\n+ info: 40"
+}

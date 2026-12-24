@@ -7,7 +7,7 @@
       "name": "Say Hi!",
       "status": "fail",
       "message": "Expected: \"Hello, World!\"\nActual: \"Goodbye, World!\"",
-      "test_code": "return assertEqual \"Hello, World!\" HelloWorld.hello"
+      "test_code": "#eval hello\n-- expected: \"Hello, World!\""
     }
   ]
 }

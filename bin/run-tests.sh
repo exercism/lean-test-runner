@@ -15,7 +15,10 @@ exit_code=0
 
 solution_file () {
     for file in "${1}"/*.lean; do
-        [ "${file}" = *Test.lean ] && continue
+        # Extra.lean is a read-only file that an exercise may ship next to the solution.
+        case "${file}" in
+            *Test.lean | */Extra.lean) continue ;;
+        esac
         printf '%s\n' "${file}"
         return
     done

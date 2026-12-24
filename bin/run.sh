@@ -1,4 +1,4 @@
-#!/usr/bin/env sh
+#!/usr/bin/env bash
 
 # Synopsis:
 # Run the test runner on a solution.
@@ -63,9 +63,20 @@ mv "${tmp_dir}/${pascal_slug}.lean" "${tmp_dir}/Solution.lean"
 mv "${tmp_dir}/${pascal_slug}Test.lean" "${tmp_dir}/ExerciseTest.lean"
 sed -i "s/[[:space:]]*import[[:space:]]\+${pascal_slug}/import Solution/g" "${tmp_dir}/ExerciseTest.lean"
 
+# The solution and the tests are compiled as Solution.lean and ExerciseTest.lean. An error message
+# names the files as the student knows them.
+name_student_files () {
+    if jq -e '.message | type == "string"' "${results_file}" > /dev/null 2>&1; then
+        jq --arg name "${pascal_slug}" '.message |= (gsub("\\bSolution\\.lean"; $name + ".lean")
+            | gsub("\\bExerciseTest\\.lean"; $name + "Test.lean"))' "${results_file}" > "${results_file}.tmp" \
+            && mv "${results_file}.tmp" "${results_file}"
+    fi
+}
+
 # Build and run the tests without lake (see bin/fast-run.sh). If that fails for any
 # reason, fall through to `lake test`, which reports errors exactly as before.
 if /opt/test-runner/bin/fast-run.sh "${tmp_dir}" "${output_dir}"; then
+    name_student_files
     echo "${slug}: done"
     exit 0
 fi
@@ -95,7 +106,11 @@ if [ ! -f "${results_file}" ]; then
     if [ -z "${cleaned}" ]; then
         cleaned="No tests were executed"
     fi
-    jq -n --arg msg "${cleaned}" '{version: 3, status: "error", message: $msg}' > "${results_file}"
+    # The message goes through stdin, not an argument, which has a size limit. The interface
+    # limits it to 65535 characters, fewer for multibyte characters: in effect 65535 UTF-8 bytes.
+    # A code point is at most 4 bytes, so 16383 of them always fit.
+    jq -Rs '{version: 3, status: "error", message: .[:16383]}' <<< "${cleaned}" > "${results_file}"
 fi
 
+name_student_files
 echo "${slug}: done"

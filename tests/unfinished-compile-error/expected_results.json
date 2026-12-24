@@ -1,0 +1,5 @@
+{
+  "version": 3,
+  "status": "error",
+  "message": "error: Lasagna.lean:4:2: Type mismatch\n  \"40\"\nhas type\n  String\nbut is expected to have type\n  Nat"
+}
