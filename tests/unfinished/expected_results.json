@@ -1,1 +1,42 @@
-{"version": 3, "status": "fail", "message": null, "tests": [{"name": "flour for three loaves", "status": "pass", "message": null, "test_code": "#eval flourFor 3\n-- expected: 1500", "task_id": 1}, {"name": "baking time for three loaves", "status": "fail", "message": "Not finished yet: `Bakery.bakingMinutes` still depends on `sorry`.", "test_code": "#eval bakingMinutes 3\n-- expected: 75", "task_id": 2}, {"name": "a loaf as text", "status": "fail", "message": "Not finished yet: this test reached a `sorry`.", "test_code": "#eval toString (Loaf.mk 500)\n-- expected: \"a loaf of 500 g\"", "task_id": 3}, {"name": "an order of two loaves", "status": "pass", "message": null, "test_code": "#eval order 2\n-- expected: \"2 loaves need 1000 g of flour\"", "task_id": 4}, {"name": "more loaves never need less flour", "status": "fail", "message": "Not finished yet: `Bakery.flourFor_two_steps` still depends on `sorry`.", "test_code": "example : ∀ n : Nat, flourFor n ≤ flourFor (n + 2) := flourFor_two_steps", "task_id": 5}]}
+{
+  "version": 3,
+  "status": "fail",
+  "message": null,
+  "tests": [
+    {
+      "name": "flour for three loaves",
+      "status": "pass",
+      "message": null,
+      "test_code": "#eval flourFor 3\n-- expected: 1500",
+      "task_id": 1
+    },
+    {
+      "name": "baking time for three loaves",
+      "status": "fail",
+      "message": "Not finished yet: `Bakery.bakingMinutes` still depends on `sorry`.",
+      "test_code": "#eval bakingMinutes 3\n-- expected: 75",
+      "task_id": 2
+    },
+    {
+      "name": "a loaf as text",
+      "status": "fail",
+      "message": "Not finished yet: this test reached a `sorry`.",
+      "test_code": "#eval toString (Loaf.mk 500)\n-- expected: \"a loaf of 500 g\"",
+      "task_id": 3
+    },
+    {
+      "name": "an order of two loaves",
+      "status": "pass",
+      "message": null,
+      "test_code": "#eval order 2\n-- expected: \"2 loaves need 1000 g of flour\"",
+      "task_id": 4
+    },
+    {
+      "name": "more loaves never need less flour",
+      "status": "fail",
+      "message": "Not finished yet: `Bakery.flourFor_two_steps` still depends on `sorry`.",
+      "test_code": "example : ∀ n : Nat, flourFor n ≤ flourFor (n + 2) := flourFor_two_steps",
+      "task_id": 5
+    }
+  ]
+}

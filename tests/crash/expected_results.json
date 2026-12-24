@@ -1,1 +1,28 @@
-{"version": 3, "status": "fail", "message": null, "tests": [{"name": "Expected oven time in minutes", "status": "pass", "message": null, "test_code": "#eval expectedMinutesInOven\n-- expected: 40", "task_id": 1}, {"name": "Remaining oven time in minutes", "status": "error", "message": "The test stopped the program:\nStack overflow detected. Aborting.", "test_code": "#eval remainingMinutesInOven 30\n-- expected: 10", "task_id": 2}, {"name": "Preparation time in minutes", "status": "pass", "message": null, "test_code": "#eval preparationTimeInMinutes 2\n-- expected: 4", "task_id": 3}]}
+{
+  "version": 3,
+  "status": "fail",
+  "message": null,
+  "tests": [
+    {
+      "name": "Expected oven time in minutes",
+      "status": "pass",
+      "message": null,
+      "test_code": "#eval expectedMinutesInOven\n-- expected: 40",
+      "task_id": 1
+    },
+    {
+      "name": "Remaining oven time in minutes",
+      "status": "error",
+      "message": "The test stopped the program:\nStack overflow detected. Aborting.",
+      "test_code": "#eval remainingMinutesInOven 30\n-- expected: 10",
+      "task_id": 2
+    },
+    {
+      "name": "Preparation time in minutes",
+      "status": "pass",
+      "message": null,
+      "test_code": "#eval preparationTimeInMinutes 2\n-- expected: 4",
+      "task_id": 3
+    }
+  ]
+}

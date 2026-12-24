@@ -1,1 +1,28 @@
-{"version": 3, "status": "fail", "message": null, "tests": [{"name": "Ada holds a key", "status": "pass", "message": null, "test_code": "example : HasKey .ada := ada_has_key", "task_id": 1}, {"name": "Ada opened the box", "status": "fail", "message": "Not finished yet: `Lockbox.ada_opened` still depends on `sorry`.", "test_code": "example : Opened .ada := ada_opened", "task_id": 2}, {"name": "the opener opened the box", "status": "fail", "message": "Not finished yet: `Lockbox.opener` still depends on `sorry`.", "test_code": "example : Opened opener := opener_opened", "task_id": 3}]}
+{
+  "version": 3,
+  "status": "fail",
+  "message": null,
+  "tests": [
+    {
+      "name": "Ada holds a key",
+      "status": "pass",
+      "message": null,
+      "test_code": "example : HasKey .ada := ada_has_key",
+      "task_id": 1
+    },
+    {
+      "name": "Ada opened the box",
+      "status": "fail",
+      "message": "Not finished yet: `Lockbox.ada_opened` still depends on `sorry`.",
+      "test_code": "example : Opened .ada := ada_opened",
+      "task_id": 2
+    },
+    {
+      "name": "the opener opened the box",
+      "status": "fail",
+      "message": "Not finished yet: `Lockbox.opener` still depends on `sorry`.",
+      "test_code": "example : Opened opener := opener_opened",
+      "task_id": 3
+    }
+  ]
+}
