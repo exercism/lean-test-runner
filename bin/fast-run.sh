@@ -133,7 +133,7 @@ fi
 objects=()
 pids=()
 unfinished=false
-for module in ${modules}; do
+for module in "${modules[@]}"; do
     lean_args=("${module}.lean" -o "${out}/${module}.olean" -i "${out}/${module}.ilean" -c "${out}/${module}.c")
     if ! run_lean "${module}" -DwarningAsError=true "${lean_args[@]}"; then
         if [ "${module}" = Solution ] && printf '%s' "${lean_output}" | grep -q 'declaration uses .sorry.'; then
