@@ -125,7 +125,7 @@ run_lean () {
 # Lake only builds Extra when the solution or the tests import it.
 modules=(Solution ExerciseTest)
 if grep -qE '^[[:space:]]*import[[:space:]]+Extra([[:space:]]|$)' Solution.lean ExerciseTest.lean; then
-    modules="Extra ${modules}"
+    modules=(Extra "${modules[@]}")
 fi
 
 # Compile each module in import order. Each module's C file is compiled in the
@@ -136,7 +136,7 @@ unfinished=false
 for module in "${modules[@]}"; do
     lean_args=("${module}.lean" -o "${out}/${module}.olean" -i "${out}/${module}.ilean" -c "${out}/${module}.c")
     if ! run_lean "${module}" -DwarningAsError=true "${lean_args[@]}"; then
-        if [[ "${module}" = Solution && "${lean_output}" = *'declaration uses .sorry.'* ]]; then
+        if [[ "${module}" = Solution && "${lean_output}" = *'declaration uses `sorry`'* ]]; then
             # The compiler says that a declaration uses `sorry`, which `admit` and `stop` also do.
             # Try the solution once more with that warning switched off. Every other
             # warning is still an error, so this only succeeds for an unfinished solution.
@@ -144,8 +144,8 @@ for module in "${modules[@]}"; do
             if run_lean "${module}" -DwarningAsError=true -Dwarn.sorry=false "${lean_args[@]}"; then
                 unfinished=true
             else
-                report_errors "${lean_output}" && exit 0
-                exit 1
+                report_errors "${lean_output}"
+                exit
             fi
         elif ${unfinished} && [[ "${module}" == ExerciseTest ]]; then
             report_errors "${lean_output}" && exit 0
@@ -155,7 +155,7 @@ for module in "${modules[@]}"; do
         fi
     fi
     # lake --wfail fails on any warning, so leave anything unusual to lake.
-    printf '%s' "${lean_output}" | grep -qE '(^|: )(warning|error):' && exit 1
+    grep -qE '(^|: )(warning|error):' <<< "${lean_output}" && exit 1
     ( "${toolchain}/bin/clang" -c -o "${out}/${module}.o" "${out}/${module}.c" "${cflags[@]}" \
         2> "${out}/${module}.clang.log" && [ ! -s "${out}/${module}.clang.log" ] ) &
     pids+=($!)
@@ -181,9 +181,9 @@ done
 # A solution that compiled without a warning has nothing to ask about, and skips that step.
 # LEANTEST_COMPILE_ERRORS names the errors of the strict compile, which LeanTest reports when the
 # tests cannot show that the solution is unfinished (see "`sorry` left in the solution" there).
-if ${unfinished}; then
+if "${unfinished}"; then
     export LEAN="${toolchain}/bin/lean"
-    printf '%s' "$(format_errors "${strict_output}")" > "${out}/compile-errors.txt"
+    format_errors "${strict_output}" > "${out}/compile-errors.txt"
     export LEANTEST_COMPILE_ERRORS="${out}/compile-errors.txt"
 else
     unset LEAN LEANTEST_COMPILE_ERRORS
@@ -208,7 +208,7 @@ EXERCISM_OUTPUT_DIR="${output_dir}" EXERCISM_TEST_FILE="${build_dir}/ExerciseTes
 # covers a test program that could not check.
 if [[ ! -f "${output_dir}/results.json" && "${unfinished}" == true ]] \
     && grep -q "executed 'sorry'" "${out}/tests.stderr"; then
-    report_errors "${strict_output}" && exit 0
+    report_errors "${strict_output}" && exit
 fi
 [[ -f "${output_dir}/results.json" ]] || exit
 
