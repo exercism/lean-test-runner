@@ -115,10 +115,10 @@ run_lean () {
     # Only the start of a long message is kept: a test shows at most 500 characters of output.
     jq -rR 'fromjson? | objects
         | select(.severity == "information") | [.fileName, .pos.line, .data[0:2000]] | @tsv' <<< "${lean_output}" > "${eval_output}"
-    lean_output=$(printf '%s\n' "${lean_output}" | jq -rR '(try fromjson catch null) as $m
+    lean_output=$(jq -rR '(try fromjson catch null) as $m
         | if ($m | type) != "object" then .
           elif $m.severity == "information" then empty
-          else "\($m.fileName):\($m.pos.line):\($m.pos.column): \($m.severity): \($m.data)" end')
+          else "\($m.fileName):\($m.pos.line):\($m.pos.column): \($m.severity): \($m.data)" end' <<< "${lean_output}")
     return "${status}"
 }
 
