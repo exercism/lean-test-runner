@@ -216,7 +216,6 @@ fi
 # every test passed; this only covers a test program that could not ask.
 if "${unfinished}" && jq -e '.status == "pass"' "${output_dir}/results.json" > /dev/null; then
     rm -f "${output_dir}/results.json"
-    report_errors "${strict_output}" && exit 0
-    exit 1
+    report_errors "${strict_output}"
+    exit
 fi
-exit 0
