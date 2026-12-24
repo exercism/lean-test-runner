@@ -210,7 +210,7 @@ if [[ ! -f "${output_dir}/results.json" && "${unfinished}" == true ]] \
     && grep -q "executed 'sorry'" "${out}/tests.stderr"; then
     report_errors "${strict_output}" && exit 0
 fi
-[[ -f "${output_dir}/results.json" ]] || exit 1
+[[ -f "${output_dir}/results.json" ]] || exit
 
 # An unfinished solution must not pass. LeanTest reports the errors of the strict compile when
 # every test passed; this only covers a test program that could not ask.
