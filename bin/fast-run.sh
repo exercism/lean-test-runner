@@ -136,7 +136,7 @@ unfinished=false
 for module in "${modules[@]}"; do
     lean_args=("${module}.lean" -o "${out}/${module}.olean" -i "${out}/${module}.ilean" -c "${out}/${module}.c")
     if ! run_lean "${module}" -DwarningAsError=true "${lean_args[@]}"; then
-        if [ "${module}" = Solution ] && printf '%s' "${lean_output}" | grep -q 'declaration uses .sorry.'; then
+        if [[ "${module}" = Solution && "${lean_output}" = *'declaration uses .sorry.'* ]]; then
             # The compiler says that a declaration uses `sorry`, which `admit` and `stop` also do.
             # Try the solution once more with that warning switched off. Every other
             # warning is still an error, so this only succeeds for an unfinished solution.
