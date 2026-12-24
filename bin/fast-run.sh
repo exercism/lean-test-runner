@@ -123,7 +123,7 @@ run_lean () {
 }
 
 # Lake only builds Extra when the solution or the tests import it.
-modules="Solution ExerciseTest"
+modules=(Solution ExerciseTest)
 if grep -qE '^[[:space:]]*import[[:space:]]+Extra([[:space:]]|$)' Solution.lean ExerciseTest.lean; then
     modules="Extra ${modules}"
 fi
